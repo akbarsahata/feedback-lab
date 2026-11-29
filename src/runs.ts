@@ -218,6 +218,8 @@ export interface TestRunDetail {
   startedAt: string | null;
   finishedAt: string | null;
   incompleteReason: string | null;
+  /** True when this run belongs to dataset authoring, not ordinary use. */
+  datasetAttempt: boolean;
   source: Uint8Array;
   tests: RunTestSummary[];
 }
@@ -242,6 +244,7 @@ interface RunRow {
   started_at: string | null;
   finished_at: string | null;
   incomplete_reason: string | null;
+  dataset_attempt: number;
   source: ArrayBuffer;
 }
 
@@ -289,6 +292,8 @@ export async function getTestRun(db: D1Database, runId: string): Promise<TestRun
               r.comparison_rule,
               r.python_release, r.runner_artifact, r.limits_json, r.status,
               r.queued_at, r.started_at, r.finished_at, r.incomplete_reason,
+              EXISTS (SELECT 1 FROM dataset_attempts a WHERE a.run_id = r.id)
+                AS dataset_attempt,
               s.source
        FROM test_runs r
        JOIN submission_versions s ON s.id = r.submission_id
@@ -333,6 +338,7 @@ export async function getTestRun(db: D1Database, runId: string): Promise<TestRun
     startedAt: run.started_at,
     finishedAt: run.finished_at,
     incompleteReason: run.incomplete_reason,
+    datasetAttempt: run.dataset_attempt === 1,
     source: new Uint8Array(run.source),
     tests: results.map((row) => ({
       id: row.test_id,

@@ -146,6 +146,11 @@ HTML:
 | `POST /datasets/:revisionId/runs` | Launch a pinned study run for one dataset submission. |
 | `POST /datasets/:revisionId/freeze` | Freeze a fully verified, fully run dataset revision. |
 | `POST /datasets/:revisionId/release` | Release held-out cases with a study-protocol reference. |
+| `GET /runs/:runId/feedback` | Pinned source, rubric, test evidence, attempts, the current draft, and review history for an ordinary function run. |
+| `POST /runs/:runId/feedback` | Explicitly generate or retry ordinary feedback (CSRF required). GETs never call the model. |
+| `GET /datasets/:revisionId/study/feedback` | Pilot picker of frozen function submissions; main appears only after held-out release. |
+| `GET`, `POST /datasets/:revisionId/study/feedback/:submissionId?use=pilot\|main` | Read or generate/retry one gated frozen study submission. |
+| `POST /runs/:runId/feedback/review`, `POST /datasets/:revisionId/study/feedback/:submissionId/review` | Append an accept, edit, or reject decision for the scoped draft (CSRF required). |
 
 ## JSON API and generated docs
 
@@ -205,6 +210,35 @@ Study JSON endpoints, all researcher-only:
 
 The real corpus, scoring key, and verification record stay in restricted researcher storage; this public repository commits only the format, implementation, tests, and disposable examples. The initial corpus must still be imported, verified, run, and frozen in an authorized environment with the real private runner.
 
+## Direct AI feedback
+
+Issue #5 adds one direct-feedback workflow with two explicit entry points:
+
+- an ordinary function run that is `complete` or terminally `incomplete` because the runner failed, and is not a dataset authoring run;
+- one frozen study submission, using the existing pilot (`development`) and main (`held_out`, released) gates.
+
+Queued and running runs are ineligible. Script runs, dataset authoring runs, draft revisions, unreleased held-out cases, and wrong-split submissions are denied even through direct POSTs. Completing a run never calls the model, and neither does opening a page.
+
+The server resolves and pins the evidence for every feedback operation. The model receives only the assignment task, entry point, ordered rubric, exact source text, and supplied function tests with expectation and outcome in distinct fields. Provenance IDs, counterpart sources, scoring keys, pair labels, case keys, and authoring verification never enter the request. Missing evidence is kept explicit: infrastructure failures and unstarted tests are marked unavailable, while their configured expectations remain visible. All-unavailable runs still allow code-and-rubric feedback.
+
+A reviewable draft contains exactly one row per rubric criterion, in rubric order. Each row has a finding, a next step, evidence references and/or an insufficiency note. Source citations are inclusive one-based line ranges; test citations name a supplied test ID and the aspect `expectation` or `outcome`. A known-unavailable outcome cannot be cited as observed support. Unknown test locators are rendered plainly rather than linked or marked verified (deeper reference verification belongs to #6).
+
+Generation uses the OpenAI Responses API with `store: false`, strict JSON Schema Structured Outputs, no tools, a fixed 45-second provider deadline, and no automatic retry or truncation. `FEEDBACK_MODEL` and the `OPENAI_API_KEY` Worker secret must both be present. Without them, generation is unavailable but saved drafts and reviews still work. Each attempt records the model ID, prompt version, schema version, provider response/request IDs when available, timing, and a small safe failure code. A usable draft blocks regeneration, including after a reject. Concurrent posts share one live claim; expired claims are shown as retryable and can never publish a late draft.
+
+Reviews are append-only. **Accept** approves the original pre-review snapshot (labelled **Accept original** after an edit exists), **Edit** validates and approves submitted content, and **Reject** records a decision with no approved feedback. Every decision keeps the actor, time, revision number, and per-criterion text/evidence changes. A stale save returns `409` with the newer revision and the reviewer's unsaved edits still visible; it never auto-applies them.
+
+### Restricted archive and retention
+
+`FEEDBACK_ARCHIVE` is a private R2 bucket with public access and custom domains disabled. Before every study model call, the exact outbound body (without headers) is written to `study/<revisionId>/<attemptId>/request.json` and linked to the attempt. If that write or linkage fails, the attempt stops before the provider is called. Ordinary request bodies are never archived. Unusable raw response bytes are stored unchanged: study bodies under `study/<revisionId>/<attemptId>/unusable-response.body`, ordinary bodies under `ordinary-unusable/<attemptId>/response.body`. A transport failure with no body records metadata only.
+
+Feedback pages show attempt IDs, status, versions, and archive capture status — never request bodies, response bodies, or download links. Operational logs carry known fields only (attempt ID, stage, result code, versions, timing, safe HTTP status); provider and archive errors are caught before the top-level error logger.
+
+Configure an R2 lifecycle rule on the `ordinary-unusable/` prefix with a 30-day expiry. R2 may remove eligible objects asynchronously; attempt metadata survives object expiry. Keep `study/` outside that rule: a maintainer records the later paper/thesis finalization date and expires study payloads 12 months later under #11. Designated maintainers retrieve objects through bucket-scoped Cloudflare permissions using the attempt ID; routine researchers see only feedback and safe attempt metadata.
+
+### Limits
+
+Source uploads remain capped at 64 KiB and suites at 100 tests. Feedback generation also requires the aggregate projection to be at most 512 KiB and the final serialized provider request to be at most 640 KiB. An oversized submission makes no provider call and records an `oversize` failure on its target. The parser refuses response bodies over 2 MiB as unusable, but the exact bytes are still archived.
+
 ## Deployment
 
 Production uses the `feedback-lab` Worker and D1 database at <https://python-assessor.akbarsahata.id>. Cloudflare manages DNS and TLS through the Worker Custom Domain. The `workers.dev` hostname and preview URLs are disabled.
@@ -217,16 +251,18 @@ For an initial deployment, authenticate Wrangler and select the Cloudflare accou
 
 1. If the database does not already exist, run `npx wrangler d1 create feedback-lab`.
 2. Create the test-run queue once: `npx wrangler queues create feedback-lab-test-runs`.
-3. `npm run db:migrate:remote`.
-4. Provision two researchers and one member:
+3. Create the private feedback archive once: `npx wrangler r2 bucket create feedback-lab-feedback-archive`. Keep public access, custom domains, and any app download route disabled. Add an R2 lifecycle rule scoped to `ordinary-unusable/` with a 30-day expiry; leave `study/` outside it.
+4. Add `FEEDBACK_MODEL` (a model that supports strict Structured Outputs) to the Worker `vars`, and provision the key directly: `npx wrangler secret put OPENAI_API_KEY`.
+5. `npm run db:migrate:remote`.
+6. Provision two researchers and one member:
    ```sh
    npm run provision -- --email researcher-a@example.edu --role researcher
    npm run provision -- --email researcher-b@example.edu --role researcher
    npm run provision -- --email member@example.edu --role member
    ```
-5. Deploy the private runner Worker: `npx wrangler deploy -c runner-worker/wrangler.jsonc`.
-6. `npm run deploy`.
-7. Complete the hosted checklist below.
+7. Deploy the private runner Worker: `npx wrangler deploy -c runner-worker/wrangler.jsonc`.
+8. `npm run deploy`.
+9. Complete the hosted checklist below.
 
 ### Local verification performed
 
@@ -239,6 +275,7 @@ For an initial deployment, authenticate Wrangler and select the Cloudflare accou
 - `npm test` also covers `function-value-v1`, exact-version launch rejection, 64 KiB upload bounds, source byte preservation including a UTF-8 BOM, typed evidence, continuation after failures, duplicate delivery, late-result rejection, reconciliation, and access to run pages.
 - Issue #3 coverage includes script configuration and 16 KiB/UTF-8 validation, exact stdin/expected-stdout preservation, format switches with old evidence retained, the stdout comparison matrix, invalid UTF-8 and resource-limit precedence, the old-migration D1 fixture with `foreign_key_check`, generated request/response schema checks, and researcher-only `/api/docs`, `/api/openapi.json`, and pinned assets.
 - Issue #4 coverage includes package validation with case-level errors, split/family/source isolation, targeted-error consistency, idempotent import with digest conflicts, exact assignment snapshots, sign-off fingerprint invalidation, complete-run freeze gates, retained failed attempts and retries, immutable frozen revisions, pilot/held-out release enforcement, and an allowlisted one-submission evidence projection. The disposable example package imports and is validated in tests.
+- Issue #5 coverage includes function/script/dataset/queued eligibility, partial and all-unavailable outages, exact rubric coverage and unavailable-outcome rejection, ordinary and study request projection canaries, byte-equal study request archiving before the call, archive failures that stop the call, exact unusable response bytes, metadata-only no-body failures, concurrent claims, lease expiry with late completion, retry history, safe failure copy, missing model configuration, all review decisions and corrections, stale-save preservation, fabricated references, cross-target drafts, and role/origin/CSRF enforcement.
 - `python3 -m unittest discover -s runner -p 'test_*.py'` covers the native runner contract, including timeout with child processes, output caps, invalid UTF-8 output, recursion, unsupported and cyclic returns, the 1 MiB return budget, script `__main__` execution, byte-exact stdin through EOF, empty input/output, CRLF preservation, nonzero exit, artifact mismatches, and the private HTTP endpoint. The memory-limit case runs on Linux only.
 
 ### Hosted verification checklist
@@ -310,13 +347,21 @@ src/
   dataset-web.ts          researcher dataset routes
   dataset-pages.ts        dataset library, review, freeze, and release views
   dataset-api.ts          researcher-only study JSON endpoints
+  feedback-contract.ts    versioned feedback schema, limits, and assignment checks
+  feedback-evidence.ts    target eligibility, pinned evidence, model-facing projection
+  feedback-repository.ts  D1 targets, claims, drafts, and append-only reviews
+  feedback-openai.ts      Responses API adapter with an injectable transport
+  feedback-archive.ts     restricted R2 keys and exact-byte writes
+  feedback.ts             generate/read/review operations
+  feedback-web.ts         researcher feedback routes and form parsing
+  feedback-pages.ts       feedback, evidence, review-history, and study picker views
   coordinator.ts  sequential run execution and persistence
   function-value.ts exact typed return comparison
   runs.ts         submission and test-run storage and state transitions
   runner.ts       private runner job/result contract
   runs-web.ts     run summary and per-test evidence pages
   upload.ts       bounded UTF-8 source uploads
-migrations/       D1 schema (no seeds); 0003 rebuilds the assignment/run graph, 0004 adds datasets
+migrations/       D1 schema (no seeds); 0003 rebuilds the assignment/run graph, 0004 adds datasets, 0006 adds direct feedback
 examples/dataset-package/ disposable import example, not study data
 public/api/docs/  pinned same-origin Swagger UI assets from swagger-ui-dist 5.36.0
 runner/           native Python runner, image, contract tests

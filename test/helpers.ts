@@ -181,6 +181,10 @@ export async function postMultipart(
 
 export async function clearDatabase(): Promise<void> {
   await env.DB.batch([
+    env.DB.prepare('DELETE FROM feedback_reviews'),
+    env.DB.prepare('DELETE FROM feedback_drafts'),
+    env.DB.prepare('DELETE FROM feedback_attempts'),
+    env.DB.prepare('DELETE FROM feedback_targets'),
     env.DB.prepare('DELETE FROM dataset_protocol_locks'),
     env.DB.prepare('DELETE FROM dataset_attempts'),
     env.DB.prepare('DELETE FROM dataset_signoffs'),
@@ -209,4 +213,15 @@ export async function countRows(table: string): Promise<number> {
     count: number;
   }>();
   return row?.count ?? 0;
+}
+
+export async function clearFeedbackArchive(): Promise<void> {
+  let cursor: string | undefined;
+  do {
+    const page = await env.FEEDBACK_ARCHIVE.list(cursor === undefined ? {} : { cursor });
+    for (const object of page.objects) {
+      await env.FEEDBACK_ARCHIVE.delete(object.key);
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor !== undefined);
 }

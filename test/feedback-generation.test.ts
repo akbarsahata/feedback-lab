@@ -1,0 +1,424 @@
+import { env } from 'cloudflare:test';
+import { describe, expect, it } from 'vitest';
+import { validateConfig } from '../src/config';
+import { reviseAssignment } from '../src/repository';
+import {
+  generateFeedback,
+  readFeedback,
+  type FeedbackDeps,
+} from '../src/feedback';
+import {
+  FeedbackTargetError,
+  resolveFeedbackProjection,
+  type FeedbackTarget,
+} from '../src/feedback-evidence';
+import {
+  claimRun,
+  markRunIncomplete,
+  markTestRunning,
+  recordTestResult,
+} from '../src/runs';
+import { seedUser } from './helpers';
+import { assignmentConfig } from './fixtures';
+import {
+  captureTransport,
+  completedEnvelope,
+  completeRun,
+  createFunctionVersion,
+  createScriptVersion,
+  feedbackDeps,
+  FEEDBACK_NOW,
+  queuedRun,
+  validFeedback,
+} from './feedback-fixtures';
+
+async function partialOutageRun(userId: string) {
+  const version = await createFunctionVersion(userId);
+  const seeded = await queuedRun(version, userId);
+  await claimRun(env.DB, seeded.runId, FEEDBACK_NOW);
+  await markTestRunning(env.DB, seeded.runId, 'list-argument', FEEDBACK_NOW);
+  await markTestRunning(env.DB, seeded.runId, 'empty-list', FEEDBACK_NOW);
+  await recordTestResult(env.DB, seeded.runId, 'list-argument', {
+    status: 'pass',
+    actualJson: '{"kind":"int","value":"4"}',
+    stdout: '',
+    stderr: '',
+    stdoutLossy: false,
+    outputTruncated: false,
+    diagnostic: null,
+    executionMs: 5,
+    startupMs: 10,
+    runnerWarm: false,
+    now: FEEDBACK_NOW,
+  });
+  await markRunIncomplete(env.DB, seeded.runId, 'The runner stopped responding.', FEEDBACK_NOW);
+  return seeded;
+}
+
+async function unavailableRun(userId: string) {
+  const version = await createFunctionVersion(userId);
+  const seeded = await queuedRun(version, userId);
+  await claimRun(env.DB, seeded.runId, FEEDBACK_NOW);
+  await markRunIncomplete(env.DB, seeded.runId, 'The runner did not start.', FEEDBACK_NOW);
+  return seeded;
+}
+
+const target = (runId: string): FeedbackTarget => ({ kind: 'ordinary', runId });
+
+describe('ordinary feedback generation', () => {
+  it('builds one draft from the pinned projection without archiving ordinary requests', async () => {
+    const user = await seedUser();
+    const { runId, version } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection);
+    const provider = captureTransport(() => completedEnvelope(feedback));
+
+    await generateFeedback(feedbackDeps({ transport: provider.transport }), target(runId), user.id);
+
+    expect(provider.requests).toHaveLength(1);
+    const body = JSON.parse(provider.requests[0]!.text) as {
+      model: string;
+      store: boolean;
+      stream: boolean;
+      input: string;
+      instructions: string;
+      text: { format: { type: string; strict: boolean } };
+    };
+    expect(body.model).toBe('test-model');
+    expect(body.store).toBe(false);
+    expect(body.stream).toBe(false);
+    expect(body.text.format).toMatchObject({ type: 'json_schema', strict: true });
+    expect(body.instructions).toContain('Never describe a test whose outcome is unavailable');
+
+    const input = JSON.parse(body.input) as {
+      task: { title: string; entryPoint: string };
+      rubric: { id: string }[];
+      source: { text: string; lineCount: number };
+      tests: { id: string; outcome: { available: boolean } }[];
+    };
+    expect(input.task.title).toBe('First positive value');
+    expect(input.task.entryPoint).toBe('first_positive');
+    expect(input.rubric.map((criterion) => criterion.id)).toEqual(['r1', 'r2']);
+    expect(input.source.text).toBe(projection.source);
+    expect(input.tests.map((test) => test.id)).toEqual(['list-argument', 'empty-list']);
+    expect(body.input).not.toContain(version.id);
+    expect(body.input).not.toContain(projection.provenance.rubricVersionId);
+    expect(body.input).not.toContain('provenance');
+    expect(body.input).not.toContain('dataset');
+
+    const view = await readFeedback(feedbackDeps(), target(runId));
+    expect(view.state.draft?.preReview).toEqual(feedback);
+    expect(view.state.draft?.aiDraft).toEqual(feedback);
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'succeeded',
+      modelId: 'test-model',
+      promptVersion: 'direct-feedback/v1',
+      providerResponseId: 'resp_test',
+      providerRequestId: 'req_test',
+      requestArchiveStatus: 'not_required',
+      failureCode: null,
+    });
+    expect((await env.FEEDBACK_ARCHIVE.list()).objects).toHaveLength(0);
+
+    const reopened = captureTransport(() => completedEnvelope(feedback));
+    await generateFeedback(feedbackDeps({ transport: reopened.transport }), target(runId), user.id);
+    expect(reopened.requests).toHaveLength(0);
+    const again = await readFeedback(feedbackDeps(), target(runId));
+    expect(again.state.attempts).toHaveLength(1);
+  });
+
+  it('records a safe failure and no draft when the model is not configured', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    let called = false;
+    await generateFeedback(
+      feedbackDeps({
+        model: null,
+        apiKey: null,
+        transport: async () => {
+          called = true;
+          return completedEnvelope({});
+        },
+      }),
+      target(runId),
+      user.id,
+    );
+
+    expect(called).toBe(false);
+    const view = await readFeedback(feedbackDeps(), target(runId));
+    expect(view.state.draft).toBeNull();
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'failed',
+      failureCode: 'model_unconfigured',
+    });
+  });
+
+  it('keeps completed outcomes beside unavailable tests in a partial outage', async () => {
+    const user = await seedUser();
+    const { runId } = await partialOutageRun(user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+
+    expect(projection.tests.map((test) => test.outcome)).toEqual([
+      expect.objectContaining({ available: true, status: 'pass' }),
+      expect.objectContaining({ available: false, status: 'infrastructure_failure' }),
+    ]);
+    expect(projection.modelInput.tests[1]).toMatchObject({
+      id: 'empty-list',
+      expectation: { argumentsJson: '[[]]', expectedReturnJson: 'null' },
+      outcome: { available: false, status: 'infrastructure_failure' },
+    });
+
+    const feedback = validFeedback(projection, (_row, index) => index === 1
+      ? {
+          evidence: [{ kind: 'test', testId: 'empty-list', aspect: 'expectation' }],
+          insufficiency: 'The interrupted run did not record an observed result.',
+        }
+      : {});
+    const provider = captureTransport(() => completedEnvelope(feedback));
+    await generateFeedback(feedbackDeps({ transport: provider.transport }), target(runId), user.id);
+
+    const view = await readFeedback(feedbackDeps(), target(runId));
+    expect(view.state.draft?.preReview).toEqual(feedback);
+  });
+
+  it('supports code-and-rubric feedback when every outcome is unavailable', async () => {
+    const user = await seedUser();
+    const { runId } = await unavailableRun(user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    expect(projection.tests.every((test) => !test.outcome.available)).toBe(true);
+    expect(projection.modelInput.tests[0]?.expectation.expectedReturnJson).toBe('4');
+
+    const feedback = validFeedback(projection, () => ({
+      evidence: [{ kind: 'source', startLine: 1, endLine: 2 }],
+      insufficiency: 'No test outcome is available from this run.',
+    }));
+    const provider = captureTransport(() => completedEnvelope(feedback));
+    await generateFeedback(feedbackDeps({ transport: provider.transport }), target(runId), user.id);
+    expect((await readFeedback(feedbackDeps(), target(runId))).state.draft?.preReview).toEqual(feedback);
+  });
+
+  it('denies queued runs, script runs, and dataset authoring runs', async () => {
+    const user = await seedUser();
+    const queued = await queuedRun(await createFunctionVersion(user.id), user.id);
+    await expect(resolveFeedbackProjection(env.DB, target(queued.runId))).rejects.toMatchObject({
+      code: 'ineligible',
+    });
+
+    const script = await completeRun(await createScriptVersion(user.id), user.id);
+    await expect(resolveFeedbackProjection(env.DB, target(script.runId))).rejects.toMatchObject({
+      code: 'not_found',
+    });
+  });
+
+  it('shares one live provider request between concurrent generation calls', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection);
+
+    let calls = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started: () => void = () => {};
+    const providerStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const deps = feedbackDeps({
+      transport: async () => {
+        calls += 1;
+        started();
+        await gate;
+        return completedEnvelope(feedback);
+      },
+    });
+
+    const first = generateFeedback(deps, target(runId), user.id);
+    await providerStarted;
+    await generateFeedback(deps, target(runId), user.id);
+    release();
+    await first;
+
+    expect(calls).toBe(1);
+    const view = await readFeedback(feedbackDeps(), target(runId));
+    expect(view.state.draft?.preReview).toEqual(feedback);
+    expect(view.state.attempts.filter((attempt) => attempt.status === 'succeeded')).toHaveLength(1);
+  });
+
+  it('cannot publish a late response after the lease expires', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection);
+
+    let clock = new Date(FEEDBACK_NOW);
+    let calls = 0;
+    const deps: FeedbackDeps = feedbackDeps({
+      leaseMs: 60_000,
+      now: () => new Date(clock),
+      transport: async () => {
+        calls += 1;
+        if (calls === 1) clock = new Date(clock.getTime() + 121_000);
+        return completedEnvelope(feedback);
+      },
+    });
+
+    await generateFeedback(deps, target(runId), user.id);
+    const late = await readFeedback(deps, target(runId));
+    expect(late.state.draft).toBeNull();
+    expect(late.state.attempts[0]).toMatchObject({
+      status: 'failed',
+      failureCode: 'lease_expired',
+    });
+
+    await generateFeedback(deps, target(runId), user.id);
+    const retried = await readFeedback(deps, target(runId));
+    expect(retried.state.draft?.preReview).toEqual(feedback);
+    expect(retried.state.attempts).toHaveLength(2);
+    expect(retried.state.attempts.filter((attempt) => attempt.status === 'succeeded')).toHaveLength(1);
+  });
+
+  it('records failed attempts for provider errors and unusable output', async () => {
+    const user = await seedUser();
+    const { runId } = await partialOutageRun(user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection);
+
+    const cases: {
+      label: string;
+      transport: () => Response;
+      code: string;
+    }[] = [
+      {
+        label: 'http error',
+        transport: () => new Response('provider-detail-canary', { status: 500 }),
+        code: 'provider_error',
+      },
+      {
+        label: 'invalid json',
+        transport: () => completedEnvelopeText('not json'),
+        code: 'invalid_response',
+      },
+      {
+        label: 'missing criterion',
+        transport: () => completedEnvelope({
+          ...feedback,
+          criteria: feedback.criteria.slice(0, 1),
+        }),
+        code: 'criteria_mismatch',
+      },
+      {
+        label: 'unavailable outcome',
+        transport: () => completedEnvelope(validFeedback(projection, (_row, index) => index === 0
+          ? {
+              evidence: [{ kind: 'test', testId: 'empty-list', aspect: 'outcome' }],
+            }
+          : {})),
+        code: 'unavailable_outcome_reference',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const provider = captureTransport(testCase.transport);
+      await generateFeedback(feedbackDeps({ transport: provider.transport }), target(runId), user.id);
+      const view = await readFeedback(feedbackDeps(), target(runId));
+      expect(view.state.draft, testCase.label).toBeNull();
+      expect(view.state.attempts[0]?.failureCode, testCase.label).toBe(testCase.code);
+    }
+  });
+
+  it('reports oversize evidence without calling the model', async () => {
+    const user = await seedUser();
+    const version = await createFunctionVersion(user.id);
+    const { runId } = await completeRun(version, user.id);
+    await env.DB.prepare(
+      `UPDATE test_results SET stderr = ? WHERE run_id = ? AND test_id = 'list-argument'`,
+    )
+      .bind('x'.repeat(600 * 1024), runId)
+      .run();
+
+    await expect(resolveFeedbackProjection(env.DB, target(runId))).rejects.toMatchObject({
+      code: 'oversize',
+    });
+
+    let called = false;
+    await generateFeedback(
+      feedbackDeps({
+        transport: async () => {
+          called = true;
+          return completedEnvelope({ criteria: [] });
+        },
+      }),
+      target(runId),
+      user.id,
+    );
+    expect(called).toBe(false);
+    const attempt = await env.DB.prepare(
+      `SELECT a.status, a.failure_code FROM feedback_attempts a
+       JOIN feedback_targets t ON t.id = a.target_id
+       WHERE t.target_key = ? ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1`,
+    )
+      .bind(`ordinary:${runId}`)
+      .first<{ status: string; failure_code: string }>();
+    expect(attempt).toMatchObject({ status: 'failed', failure_code: 'oversize' });
+    const drafts = await env.DB.prepare('SELECT COUNT(*) AS count FROM feedback_drafts').first<{
+      count: number;
+    }>();
+    expect(drafts?.count).toBe(0);
+  });
+
+  it('keeps using the run’s pinned rubric after a newer version is published', async () => {
+    const user = await seedUser();
+    const version = await createFunctionVersion(user.id);
+    const { runId } = await completeRun(version, user.id);
+
+    const revised = validateConfig(
+      assignmentConfig({
+        title: 'First positive value (revised)',
+        criteria: [
+          ...assignmentConfig().criteria,
+          { id: 'r3', description: 'Added later', expectedBehavior: 'Not in the saved run.' },
+        ],
+      }),
+    );
+    if (!revised.ok) throw new Error(JSON.stringify(revised.errors));
+    await reviseAssignment(
+      env.DB,
+      version.assignmentId,
+      version.id,
+      revised.config,
+      user.id,
+      '2026-11-29T10:00:00.000Z',
+    );
+
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    expect(projection.assignment.title).toBe('First positive value');
+    expect(projection.assignment.rubric.map((criterion) => criterion.id)).toEqual(['r1', 'r2']);
+    expect(projection.provenance.assignmentVersionId).toBe(version.id);
+    expect(projection.provenance.rubricVersionId).toBe(version.rubricVersionId);
+
+    const feedback = validFeedback(projection);
+    const provider = captureTransport(() => completedEnvelope(feedback));
+    await generateFeedback(feedbackDeps({ transport: provider.transport }), target(runId), user.id);
+    expect((await readFeedback(feedbackDeps(), target(runId))).state.draft?.preReview).toEqual(feedback);
+  });
+
+  it('rejects a nonexistent run with a not-found target error', async () => {
+    await expect(
+      resolveFeedbackProjection(env.DB, target('00000000-0000-0000-0000-000000000000')),
+    ).rejects.toBeInstanceOf(FeedbackTargetError);
+  });
+});
+
+function completedEnvelopeText(text: string): Response {
+  return new Response(
+    JSON.stringify({
+      id: 'resp_test',
+      model: 'test-model',
+      status: 'completed',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }],
+    }),
+    { status: 200, headers: { 'content-type': 'application/json', 'x-request-id': 'req_test' } },
+  );
+}

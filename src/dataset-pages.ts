@@ -127,7 +127,12 @@ export function datasetDetailPage(
     <p class="muted">Revision ${escapeHtml(dataset.packageRevision)} · <span class="tag ${dataset.status === 'frozen' ? 'ok' : 'warn'}">${escapeHtml(dataset.status)}</span>
     ${released ? '<span class="tag info">held-out released</span>' : ''}</p>
   </div>
-  <a class="button" href="/datasets">All datasets</a>
+  <div class="actions">
+    ${dataset.status === 'frozen'
+      ? `<a class="button primary" href="/datasets/${escapeHtml(dataset.id)}/study/feedback">Study feedback</a>`
+      : ''}
+    <a class="button" href="/datasets">All datasets</a>
+  </div>
 </div>
 ${noticeBlock(options.notice)}
 ${freezeIssues}

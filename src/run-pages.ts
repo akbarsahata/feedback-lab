@@ -2,6 +2,7 @@ import type { SessionUser } from './auth';
 import { escapeHtml, shell } from './html';
 import { formatJsonForDisplay, parseJsonValue } from './json';
 import type { RunTestEvidence, TestRunDetail } from './runs';
+import { splitSourceLines } from './source-lines';
 import {
   describeOutput,
   formatActualJson,
@@ -29,6 +30,9 @@ export function runPage(
   }).decode(run.source);
 
   const statusMessage = statusDetail(run);
+  const canRequestFeedback = run.format === 'function'
+    && !run.datasetAttempt
+    && (run.status === 'complete' || run.status === 'incomplete');
   const testRows = run.tests
     .map(
       (test) => `<tr>
@@ -48,6 +52,7 @@ export function runPage(
     <p class="muted">${escapeHtml(run.title)} · ${formatLabel(run.format)} assignment · version ${run.assignmentVersionNumber} · queued ${escapeHtml(formatTimestamp(run.queuedAt))}</p>
   </div>
   <div class="actions">
+    ${canRequestFeedback ? `<a class="button primary" href="/runs/${escapeHtml(run.id)}/feedback">Feedback</a>` : ''}
     <a class="button" href="/assignments/${escapeHtml(run.assignmentId)}/versions/${escapeHtml(run.assignmentVersionId)}">Assignment version</a>
     <a class="button" href="/assignments/${escapeHtml(run.assignmentId)}">Assignment</a>
   </div>
@@ -154,9 +159,8 @@ function statusDetail(run: TestRunDetail): string {
 }
 
 function lineNumberedSource(source: string): string {
-  const lines = source.split(/\r\n|\r|\n/);
-  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-  return `<div class="source" role="region" aria-label="Submitted source with line numbers" tabindex="0">${lines
+  const lines = splitSourceLines(source);
+  return `<div class="source" id="source-lines" role="region" aria-label="Submitted source with line numbers" tabindex="0">${lines
     .map(
       (line, index) => `<div class="source-line"><span class="source-number">${index + 1}</span><span class="source-code">${escapeHtml(line)}</span></div>`,
     )

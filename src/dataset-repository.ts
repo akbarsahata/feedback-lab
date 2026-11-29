@@ -12,7 +12,12 @@ import {
   type ParsedDatasetPackage,
   type ScoringEntry,
 } from './dataset-package';
-import { EXECUTION_TEST_STATUSES, submissionRunStatements, type ExecutionTestStatus } from './runs';
+import {
+  EXECUTION_TEST_STATUSES,
+  submissionRunStatements,
+  type ExecutionTestStatus,
+  type TestStatus,
+} from './runs';
 import { sha256Hex } from './upload';
 
 export class DatasetNotFoundError extends Error {
@@ -1030,6 +1035,192 @@ export async function getStudyEvidence(
         diagnostic: test.diagnostic,
       })),
     },
+  };
+}
+
+export interface StudyFeedbackIdentity {
+  revisionId: string;
+  datasetSubmissionId: string;
+  use: StudyUse;
+  format: AssignmentFormat;
+  frozenRunId: string;
+  assignmentId: string;
+  assignmentVersionId: string;
+  rubricVersionId: string;
+  testSuiteVersionId: string;
+  sourceBytes: number;
+  evidenceBytes: number;
+}
+
+/**
+ * Gated, size-only read used to reject an oversized feedback projection before
+ * loading bulk test evidence. It applies the same split rules as
+ * `getStudyEvidence` and never returns scoring or authoring material.
+ */
+export async function getStudyFeedbackIdentity(
+  db: D1Database,
+  revisionId: string,
+  use: StudyUse,
+  datasetSubmissionId: string,
+): Promise<StudyFeedbackIdentity> {
+  const split = await studySplit(db, revisionId, use);
+  const row = await db
+    .prepare(
+      `SELECT s.id, s.frozen_run_id, c.format, c.split,
+              c.assignment_id, c.assignment_version_id,
+              length(s.source) AS source_bytes,
+              v.rubric_version_id, v.test_suite_version_id,
+              (SELECT COALESCE(SUM(
+                  COALESCE(length(t.arguments_json), 0)
+                  + COALESCE(length(t.expected_return_json), 0)
+                  + COALESCE(length(tr.actual_json), 0)
+                  + COALESCE(length(tr.stdout), 0)
+                  + COALESCE(length(tr.stderr), 0)
+                  + COALESCE(length(tr.diagnostic), 0)), 0)
+               FROM tests t
+               JOIN test_results tr ON tr.run_id = s.frozen_run_id AND tr.test_id = t.test_id
+               WHERE t.test_suite_version_id = v.test_suite_version_id) AS evidence_bytes
+       FROM dataset_submissions s
+       JOIN dataset_cases c ON c.id = s.case_id
+       JOIN assignment_versions v ON v.id = c.assignment_version_id
+       WHERE s.id = ? AND c.revision_id = ?`,
+    )
+    .bind(datasetSubmissionId, revisionId)
+    .first<{
+      id: string;
+      frozen_run_id: string | null;
+      format: AssignmentFormat;
+      split: DatasetSplit;
+      assignment_id: string;
+      assignment_version_id: string;
+      source_bytes: number;
+      rubric_version_id: string;
+      test_suite_version_id: string;
+      evidence_bytes: number;
+    }>();
+  if (row === null || row.split !== split || row.frozen_run_id === null) {
+    throw new DatasetNotFoundError();
+  }
+  return {
+    revisionId,
+    datasetSubmissionId,
+    use,
+    format: row.format,
+    frozenRunId: row.frozen_run_id,
+    assignmentId: row.assignment_id,
+    assignmentVersionId: row.assignment_version_id,
+    rubricVersionId: row.rubric_version_id,
+    testSuiteVersionId: row.test_suite_version_id,
+    sourceBytes: row.source_bytes,
+    evidenceBytes: row.evidence_bytes,
+  };
+}
+
+export interface StudyFeedbackRecord extends StudyFeedbackIdentity {
+  source: string;
+  assignment: {
+    title: string;
+    description: string;
+    entryPoint: string | null;
+    rubric: { id: string; description: string; expectedBehavior: string }[];
+  };
+  tests: {
+    id: string;
+    argumentsJson: string | null;
+    expectedReturnJson: string | null;
+    status: TestStatus;
+    actualJson: string | null;
+    stdout: string | null;
+    stderr: string;
+    diagnostic: string | null;
+  }[];
+}
+
+/**
+ * Full gated study projection for direct feedback. It keeps the existing
+ * public evidence projection intact while adding the internal provenance the
+ * feedback target needs. Counterpart source, scoring keys, pair labels, and
+ * authoring checks are never selected here.
+ */
+export async function getStudyFeedbackRecord(
+  db: D1Database,
+  revisionId: string,
+  use: StudyUse,
+  datasetSubmissionId: string,
+): Promise<StudyFeedbackRecord> {
+  const identity = await getStudyFeedbackIdentity(db, revisionId, use, datasetSubmissionId);
+  const row = await db
+    .prepare(
+      `SELECT s.source, v.title, v.description, v.entry_point
+       FROM dataset_submissions s
+       JOIN dataset_cases c ON c.id = s.case_id
+       JOIN assignment_versions v ON v.id = c.assignment_version_id
+       WHERE s.id = ? AND c.revision_id = ?`,
+    )
+    .bind(datasetSubmissionId, revisionId)
+    .first<{
+      source: ArrayBuffer;
+      title: string;
+      description: string;
+      entry_point: string | null;
+    }>();
+  if (row === null) throw new DatasetNotFoundError();
+
+  const { results: criteria } = await db
+    .prepare(
+      `SELECT criterion_id, description, expected_behavior
+       FROM rubric_criteria WHERE rubric_version_id = ? ORDER BY position`,
+    )
+    .bind(identity.rubricVersionId)
+    .all<{ criterion_id: string; description: string; expected_behavior: string }>();
+
+  const { results: tests } = await db
+    .prepare(
+      `SELECT t.test_id, t.arguments_json, t.expected_return_json,
+              tr.status, tr.actual_json, tr.stdout, tr.stderr, tr.diagnostic
+       FROM test_runs r
+       JOIN tests t ON t.test_suite_version_id = r.test_suite_version_id
+       JOIN test_results tr ON tr.run_id = r.id AND tr.test_id = t.test_id
+       WHERE r.id = ?
+       ORDER BY t.position`,
+    )
+    .bind(identity.frozenRunId)
+    .all<{
+      test_id: string;
+      arguments_json: string | null;
+      expected_return_json: string | null;
+      status: TestStatus;
+      actual_json: string | null;
+      stdout: string | null;
+      stderr: string | null;
+      diagnostic: string | null;
+    }>();
+
+  return {
+    ...identity,
+    source: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      new Uint8Array(row.source),
+    ),
+    assignment: {
+      title: row.title,
+      description: row.description,
+      entryPoint: row.entry_point,
+      rubric: criteria.map((criterion) => ({
+        id: criterion.criterion_id,
+        description: criterion.description,
+        expectedBehavior: criterion.expected_behavior,
+      })),
+    },
+    tests: tests.map((test) => ({
+      id: test.test_id,
+      argumentsJson: test.arguments_json,
+      expectedReturnJson: test.expected_return_json,
+      status: test.status,
+      actualJson: test.actual_json,
+      stdout: test.stdout,
+      stderr: test.stderr ?? '',
+      diagnostic: test.diagnostic,
+    })),
   };
 }
 
