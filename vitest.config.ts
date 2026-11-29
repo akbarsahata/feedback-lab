@@ -6,6 +6,9 @@ export default defineConfig(async () => {
   const legacyMigrations = migrations.filter(
     (migration) => migration.name.startsWith('0001_') || migration.name.startsWith('0002_'),
   );
+  const preFeedbackMigrations = migrations.filter(
+    (migration) => !migration.name.startsWith('0006_'),
+  );
 
   return {
     plugins: [
@@ -15,6 +18,7 @@ export default defineConfig(async () => {
           bindings: {
             TEST_MIGRATIONS: migrations,
             LEGACY_TEST_MIGRATIONS: legacyMigrations,
+            PRE_FEEDBACK_TEST_MIGRATIONS: preFeedbackMigrations,
           },
         },
       }),

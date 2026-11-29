@@ -2,7 +2,9 @@ import type { AssignmentFormat } from './config';
 import {
   assignmentSnapshotStatements,
   getVersion,
+  listRubricCriteria,
 } from './repository';
+import { canonicalJson } from './json';
 import {
   coverageForCases,
   type AuthoringCheck,
@@ -12,7 +14,12 @@ import {
   type ParsedDatasetPackage,
   type ScoringEntry,
 } from './dataset-package';
-import { EXECUTION_TEST_STATUSES, submissionRunStatements, type ExecutionTestStatus } from './runs';
+import {
+  EXECUTION_TEST_STATUSES,
+  submissionRunStatements,
+  type ExecutionTestStatus,
+  type TestStatus,
+} from './runs';
 import { sha256Hex } from './upload';
 
 export class DatasetNotFoundError extends Error {
@@ -204,15 +211,7 @@ export async function datasetPackageDigest(files: DatasetPackageFiles): Promise<
   return sha256Hex(new TextEncoder().encode(canonicalJson(contents)));
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const record = value as Record<string, unknown>;
-  return `{${Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
-    .join(',')}}`;
-}
+
 
 export async function importDatasetPackage(
   db: D1Database,
@@ -399,6 +398,27 @@ export async function listDatasets(db: D1Database): Promise<DatasetLibraryEntry[
     caseCount: row.case_count,
     updatedAt: row.updated_at,
   }));
+}
+
+export async function getDatasetRevisionHeader(
+  db: D1Database,
+  revisionId: string,
+): Promise<{ datasetId: string; packageRevision: string; status: 'draft' | 'frozen' } | null> {
+  const row = await db
+    .prepare(
+      `SELECT d.id AS dataset_id, r.package_revision, r.status
+       FROM dataset_revisions r JOIN datasets d ON d.id = r.dataset_id
+       WHERE r.id = ?`,
+    )
+    .bind(revisionId)
+    .first<{ dataset_id: string; package_revision: string; status: 'draft' | 'frozen' }>();
+  return row === null
+    ? null
+    : {
+        datasetId: row.dataset_id,
+        packageRevision: row.package_revision,
+        status: row.status,
+      };
 }
 
 export async function getDatasetRevision(
@@ -1030,6 +1050,199 @@ export async function getStudyEvidence(
         diagnostic: test.diagnostic,
       })),
     },
+  };
+}
+
+export interface StudyFeedbackIdentity {
+  revisionId: string;
+  datasetSubmissionId: string;
+  use: StudyUse;
+  format: AssignmentFormat;
+  frozenRunId: string;
+  assignmentId: string;
+  assignmentVersionId: string;
+  rubricVersionId: string;
+  testSuiteVersionId: string;
+  sourceBytes: number;
+  metadataBytes: number;
+  evidenceBytes: number;
+}
+
+/**
+ * Gated, size-only read used to reject an oversized feedback projection before
+ * loading bulk test evidence. It applies the same split rules as
+ * `getStudyEvidence` and never returns scoring or authoring material.
+ */
+export async function getStudyFeedbackIdentity(
+  db: D1Database,
+  revisionId: string,
+  use: StudyUse,
+  datasetSubmissionId: string,
+): Promise<StudyFeedbackIdentity> {
+  const split = await studySplit(db, revisionId, use);
+  const row = await db
+    .prepare(
+      `SELECT s.id, s.frozen_run_id, c.format, c.split,
+              c.assignment_id, c.assignment_version_id,
+              length(s.source) AS source_bytes,
+              v.rubric_version_id, v.test_suite_version_id,
+              length(CAST(v.title AS BLOB)) + length(CAST(v.description AS BLOB))
+                + COALESCE(length(CAST(v.entry_point AS BLOB)), 0)
+                + (SELECT COALESCE(SUM(
+                    length(CAST(rc.criterion_id AS BLOB))
+                    + length(CAST(rc.description AS BLOB))
+                    + length(CAST(rc.expected_behavior AS BLOB))), 0)
+                   FROM rubric_criteria rc
+                   WHERE rc.rubric_version_id = v.rubric_version_id) AS metadata_bytes,
+              (SELECT COALESCE(SUM(
+                  COALESCE(length(CAST(t.arguments_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(t.expected_return_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.actual_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.stdout AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.stderr AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.diagnostic AS BLOB)), 0)), 0)
+               FROM tests t
+               JOIN test_results tr ON tr.run_id = s.frozen_run_id AND tr.test_id = t.test_id
+               WHERE t.test_suite_version_id = v.test_suite_version_id) AS evidence_bytes
+       FROM dataset_submissions s
+       JOIN dataset_cases c ON c.id = s.case_id
+       JOIN assignment_versions v ON v.id = c.assignment_version_id
+       WHERE s.id = ? AND c.revision_id = ?`,
+    )
+    .bind(datasetSubmissionId, revisionId)
+    .first<{
+      id: string;
+      frozen_run_id: string | null;
+      format: AssignmentFormat;
+      split: DatasetSplit;
+      assignment_id: string;
+      assignment_version_id: string;
+      source_bytes: number;
+      rubric_version_id: string;
+      test_suite_version_id: string;
+      metadata_bytes: number;
+      evidence_bytes: number;
+    }>();
+  if (row === null || row.split !== split || row.frozen_run_id === null) {
+    throw new DatasetNotFoundError();
+  }
+  return {
+    revisionId,
+    datasetSubmissionId,
+    use,
+    format: row.format,
+    frozenRunId: row.frozen_run_id,
+    assignmentId: row.assignment_id,
+    assignmentVersionId: row.assignment_version_id,
+    rubricVersionId: row.rubric_version_id,
+    testSuiteVersionId: row.test_suite_version_id,
+    sourceBytes: row.source_bytes,
+    metadataBytes: row.metadata_bytes,
+    evidenceBytes: row.evidence_bytes,
+  };
+}
+
+export interface StudyFeedbackRecord extends StudyFeedbackIdentity {
+  source: string;
+  assignment: {
+    title: string;
+    description: string;
+    entryPoint: string | null;
+    rubric: { id: string; description: string; expectedBehavior: string }[];
+  };
+  tests: {
+    id: string;
+    argumentsJson: string | null;
+    expectedReturnJson: string | null;
+    status: TestStatus;
+    actualJson: string | null;
+    stdout: string | null;
+    stdoutLossy: number;
+    outputTruncated: number;
+    stderr: string;
+    diagnostic: string | null;
+  }[];
+}
+
+/**
+ * Full gated study projection for direct feedback. It keeps the existing
+ * public evidence projection intact while adding the internal provenance the
+ * feedback target needs. Counterpart source, scoring keys, pair labels, and
+ * authoring checks are never selected here.
+ */
+export async function getStudyFeedbackRecord(
+  db: D1Database,
+  revisionId: string,
+  use: StudyUse,
+  datasetSubmissionId: string,
+): Promise<StudyFeedbackRecord> {
+  const identity = await getStudyFeedbackIdentity(db, revisionId, use, datasetSubmissionId);
+  const row = await db
+    .prepare(
+      `SELECT s.source, v.title, v.description, v.entry_point
+       FROM dataset_submissions s
+       JOIN dataset_cases c ON c.id = s.case_id
+       JOIN assignment_versions v ON v.id = c.assignment_version_id
+       WHERE s.id = ? AND c.revision_id = ?`,
+    )
+    .bind(datasetSubmissionId, revisionId)
+    .first<{
+      source: ArrayBuffer;
+      title: string;
+      description: string;
+      entry_point: string | null;
+    }>();
+  if (row === null) throw new DatasetNotFoundError();
+
+  const criteria = await listRubricCriteria(db, identity.rubricVersionId);
+  const { results: tests } = await db
+    .prepare(
+      `SELECT t.test_id, t.arguments_json, t.expected_return_json,
+              tr.status, tr.actual_json, tr.stdout, tr.stderr, tr.diagnostic,
+              tr.stdout_lossy AS stdoutLossy, tr.output_truncated AS outputTruncated
+       FROM test_runs r
+       JOIN tests t ON t.test_suite_version_id = r.test_suite_version_id
+       JOIN test_results tr ON tr.run_id = r.id AND tr.test_id = t.test_id
+       WHERE r.id = ?
+       ORDER BY t.position`,
+    )
+    .bind(identity.frozenRunId)
+    .all<{
+      test_id: string;
+      arguments_json: string | null;
+      expected_return_json: string | null;
+      status: TestStatus;
+      actual_json: string | null;
+      stdout: string | null;
+      stdoutLossy: number;
+      outputTruncated: number;
+      stderr: string | null;
+      diagnostic: string | null;
+    }>();
+
+  return {
+    ...identity,
+    source: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      new Uint8Array(row.source),
+    ),
+    assignment: {
+      title: row.title,
+      description: row.description,
+      entryPoint: row.entry_point,
+      rubric: criteria,
+    },
+    tests: tests.map((test) => ({
+      id: test.test_id,
+      argumentsJson: test.arguments_json,
+      expectedReturnJson: test.expected_return_json,
+      status: test.status,
+      actualJson: test.actual_json,
+      stdout: test.stdout,
+      stdoutLossy: test.stdoutLossy,
+      outputTruncated: test.outputTruncated,
+      stderr: test.stderr ?? '',
+      diagnostic: test.diagnostic,
+    })),
   };
 }
 

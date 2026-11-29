@@ -184,12 +184,31 @@ export async function getActiveVersion(
   return loadVersionDetail(db, row);
 }
 
+export async function listRubricCriteria(
+  db: D1Database,
+  rubricVersionId: string,
+): Promise<{ id: string; description: string; expectedBehavior: string }[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT criterion_id, description, expected_behavior
+       FROM rubric_criteria
+       WHERE rubric_version_id = ?
+       ORDER BY position ASC`,
+    )
+    .bind(rubricVersionId)
+    .all<{ criterion_id: string; description: string; expected_behavior: string }>();
+  return results.map((criterion) => ({
+    id: criterion.criterion_id,
+    description: criterion.description,
+    expectedBehavior: criterion.expected_behavior,
+  }));
+}
+
 export async function getVersion(
   db: D1Database,
   assignmentId: string,
   versionId: string,
-): Promise<AssignmentVersionDetail> {
-  const row = await db
+): Promise<AssignmentVersionDetail> {  const row = await db
     .prepare(
       `SELECT v.*, u.email AS created_by_email
        FROM assignment_versions v
@@ -397,16 +416,8 @@ async function loadVersionDetail(
   db: D1Database,
   row: VersionRow,
 ): Promise<AssignmentVersionDetail> {
-  const [criteriaResult, testsResult] = await Promise.all([
-    db
-      .prepare(
-        `SELECT criterion_id, description, expected_behavior
-         FROM rubric_criteria
-         WHERE rubric_version_id = ?
-         ORDER BY position ASC`,
-      )
-      .bind(row.rubric_version_id)
-      .all<{ criterion_id: string; description: string; expected_behavior: string }>(),
+  const [criteria, testsResult] = await Promise.all([
+    listRubricCriteria(db, row.rubric_version_id),
     db
       .prepare(
         `SELECT test_id, arguments_json, expected_return_json, stdin,
@@ -429,11 +440,7 @@ async function loadVersionDetail(
     testSuiteVersionId: row.test_suite_version_id,
     createdAt: row.created_at,
     createdBy: { id: row.created_by, email: row.created_by_email },
-    criteria: criteriaResult.results.map((criterion) => ({
-      id: criterion.criterion_id,
-      description: criterion.description,
-      expectedBehavior: criterion.expected_behavior,
-    })),
+    criteria,
   };
 
   if (row.format === 'function') {

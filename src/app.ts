@@ -5,6 +5,8 @@ import { handleDatasetsHtml } from './dataset-web';
 import { handleApiDocs } from './docs';
 import { validatedJsonResponse } from './validated-response';
 import { executeRun } from './coordinator';
+import { expireFeedbackAttempts } from './feedback-repository';
+import { handleFeedbackHtml } from './feedback-web';
 import { reconcileRuns } from './runs';
 import { handleRunsHtml } from './runs-web';
 import { handleAssignmentsHtml } from './web';
@@ -58,7 +60,11 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
-    await reconcileRuns(env.DB, new Date());
+    const now = new Date();
+    await Promise.all([
+      reconcileRuns(env.DB, now),
+      expireFeedbackAttempts(env.DB, now.toISOString()),
+    ]);
   },
 };
 
@@ -102,6 +108,9 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   const datasetsApiResponse = await handleDatasetsApi(request, env, path);
   if (datasetsApiResponse !== null) return datasetsApiResponse;
+
+  const feedbackResponse = await handleFeedbackHtml(request, env, path);
+  if (feedbackResponse !== null) return feedbackResponse;
 
   const datasetsHtmlResponse = await handleDatasetsHtml(request, env, path);
   if (datasetsHtmlResponse !== null) return datasetsHtmlResponse;

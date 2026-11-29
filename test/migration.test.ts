@@ -2,13 +2,23 @@ import { applyD1Migrations, env } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import { validateConfig } from '../src/config';
 import { createAssignment, getVersion, reviseAssignment } from '../src/repository';
+import { importDatasetPackage, getDatasetRevision } from '../src/dataset-repository';
+import { parseDatasetPackage } from '../src/dataset-package';
 import { getRunTestEvidence, getTestRun } from '../src/runs';
 import { assignmentConfig, scriptConfig } from './fixtures';
+import { validPackageBundle } from './dataset-fixtures';
+import { countRows } from './helpers';
 
 const NOW = '2026-11-25T00:00:00.000Z';
 
-async function resetToLegacySchema(): Promise<void> {
+async function resetToSchema(
+  migrations: { name: string; queries: string[] }[],
+): Promise<void> {
   await env.DB.batch([
+    env.DB.prepare('DROP TABLE IF EXISTS feedback_reviews'),
+    env.DB.prepare('DROP TABLE IF EXISTS feedback_drafts'),
+    env.DB.prepare('DROP TABLE IF EXISTS feedback_attempts'),
+    env.DB.prepare('DROP TABLE IF EXISTS feedback_targets'),
     env.DB.prepare('DROP TABLE IF EXISTS dataset_protocol_locks'),
     env.DB.prepare('DROP TABLE IF EXISTS dataset_attempts'),
     env.DB.prepare('DROP TABLE IF EXISTS dataset_signoffs'),
@@ -29,7 +39,11 @@ async function resetToLegacySchema(): Promise<void> {
     env.DB.prepare('DROP TABLE IF EXISTS users'),
     env.DB.prepare('DELETE FROM d1_migrations'),
   ]);
-  await applyD1Migrations(env.DB, env.LEGACY_TEST_MIGRATIONS);
+  await applyD1Migrations(env.DB, migrations);
+}
+
+async function resetToLegacySchema(): Promise<void> {
+  await resetToSchema(env.LEGACY_TEST_MIGRATIONS);
 }
 
 async function seedLegacyEvidence(): Promise<void> {
@@ -198,5 +212,50 @@ describe('migration 0003 from old migrations and data', () => {
     const legacyAfter = await getVersion(env.DB, 'a1', 'v1');
     expect(legacyAfter.title).toBe('Legacy function');
     expect(legacyAfter.format).toBe('function');
+  });
+});
+
+describe('migration 0006 from pre-feedback data', () => {
+  it('adds feedback tables without rewriting existing run and dataset rows', async () => {
+    await resetToSchema(env.PRE_FEEDBACK_TEST_MIGRATIONS);
+    await seedLegacyEvidence();
+    const bundle = validPackageBundle();
+    const parsed = parseDatasetPackage(bundle);
+    if (!parsed.ok) throw new Error(JSON.stringify(parsed.errors));
+    const imported = await importDatasetPackage(
+      env.DB,
+      parsed.package,
+      bundle,
+      'u1',
+      NOW,
+    );
+
+    const countQuery = `SELECT
+      (SELECT COUNT(*) FROM test_runs) AS runs,
+      (SELECT COUNT(*) FROM test_results) AS results,
+      (SELECT COUNT(*) FROM dataset_revisions) AS revisions,
+      (SELECT COUNT(*) FROM dataset_cases) AS cases,
+      (SELECT COUNT(*) FROM dataset_submissions) AS submissions,
+      (SELECT COUNT(*) FROM dataset_attempts) AS attempts`;
+    const before = await env.DB.prepare(countQuery).first<Record<string, number>>();
+
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+
+    const after = await env.DB.prepare(countQuery).first<Record<string, number>>();
+    expect(after).toEqual(before);
+    const violations = await env.DB.prepare('PRAGMA foreign_key_check').all();
+    expect(violations.results).toEqual([]);
+
+    expect(await countRows('feedback_targets')).toBe(0);
+    expect(await countRows('feedback_attempts')).toBe(0);
+    expect(await countRows('feedback_drafts')).toBe(0);
+    expect(await countRows('feedback_reviews')).toBe(0);
+
+    const run = await getTestRun(env.DB, 'run1');
+    expect(run.assignmentVersionId).toBe('v1');
+    expect(run.status).toBe('complete');
+    const dataset = await getDatasetRevision(env.DB, imported.revisionId);
+    expect(dataset.status).toBe('draft');
+    expect(dataset.cases).toHaveLength(12);
   });
 });

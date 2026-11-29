@@ -55,5 +55,14 @@
       "database_name": "feedback-lab",
       "migrations_dir": "migrations"
     }
+  ],
+  // Private archive for exact study requests and unusable raw responses.
+  // Public access and custom-domain serving must stay disabled; maintainers
+  // retrieve objects through bucket-scoped Cloudflare permissions.
+  "r2_buckets": [
+    {
+      "binding": "FEEDBACK_ARCHIVE",
+      "bucket_name": "feedback-lab-feedback-archive"
+    }
   ]
 }
