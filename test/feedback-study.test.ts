@@ -78,8 +78,7 @@ describe('study feedback generation', () => {
     expect(text).not.toContain('caseKey');
   });
 
-  it('never calls the model when the study request cannot be archived', async () => {
-    const user = await seedUser();
+  it('never calls the model when the study request cannot be archived', async () => {    const user = await seedUser();
     const dataset = await frozenDataset(user.id);
     const submissionId = functionCase(dataset.pilot, 'dev-fn-clean').submissionIds[0]!;
     const target = studyTarget(dataset.revisionId, submissionId);
@@ -111,6 +110,45 @@ describe('study feedback generation', () => {
       requestArchiveStatus: 'failed',
     });
     expect((await env.FEEDBACK_ARCHIVE.list()).objects).toHaveLength(0);
+  });
+
+  it('does not start a provider call when slow archive work consumes the lease', async () => {
+    const user = await seedUser();
+    const dataset = await frozenDataset(user.id);
+    const submissionId = functionCase(dataset.pilot, 'dev-fn-clean').submissionIds[0]!;
+    const target = studyTarget(dataset.revisionId, submissionId);
+
+    let clock = new Date('2026-11-29T09:00:00.000Z');
+    let called = false;
+    const archive = {
+      put: async () => {
+        clock = new Date(clock.getTime() + 120_000);
+        return { key: 'stored' };
+      },
+    } as unknown as R2Bucket;
+    await generateFeedback(
+      feedbackDeps({
+        archive,
+        leaseMs: 60_000,
+        now: () => new Date(clock),
+        transport: async () => {
+          called = true;
+          return completedEnvelope({ criteria: [] });
+        },
+      }),
+      target,
+      user.id,
+    );
+
+    expect(called).toBe(false);
+    const attempt = await env.DB.prepare(
+      `SELECT a.failure_code FROM feedback_attempts a
+       JOIN feedback_targets t ON t.id = a.target_id
+       WHERE t.target_key = ? ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1`,
+    )
+      .bind(`study:${dataset.revisionId}:${submissionId}:pilot`)
+      .first<{ failure_code: string }>();
+    expect(attempt?.failure_code).toBe('lease_expired');
   });
 
   it('denies unreleased main, wrong splits, wrong revisions, scripts, and authoring runs', async () => {

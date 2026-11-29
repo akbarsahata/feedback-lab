@@ -96,6 +96,34 @@ describe('feedback contract', () => {
     ).toMatchObject({ ok: true });
   });
 
+  it('allows generated out-of-bounds source locators only with a gap note', () => {
+    const outOfBounds = document([{
+      evidence: [{ kind: 'source', startLine: 9, endLine: 9 }],
+      insufficiency: null,
+    }]);
+    expect(validateFeedbackForAssignment(outOfBounds, RUBRIC, TESTS, 4)).toMatchObject({
+      ok: false,
+      code: 'source_range_out_of_bounds',
+    });
+    expect(
+      validateFeedbackForAssignment(outOfBounds, RUBRIC, TESTS, 4, {
+        allowUnresolvedReferences: true,
+      }),
+    ).toMatchObject({ ok: false, code: 'invalid_shape' });
+    expect(
+      validateFeedbackForAssignment(
+        document([{
+          evidence: [{ kind: 'source', startLine: 9, endLine: 9 }],
+          insufficiency: 'The cited range is outside the saved source.',
+        }]),
+        RUBRIC,
+        TESTS,
+        4,
+        { allowUnresolvedReferences: true },
+      ),
+    ).toMatchObject({ ok: true });
+  });
+
   it('rejects source ranges outside the submission or out of order', () => {
     expect(
       validateFeedbackForAssignment(
@@ -116,15 +144,43 @@ describe('feedback contract', () => {
     ).toMatchObject({ ok: false, code: 'invalid_shape' });
   });
 
-  it('leaves unknown test locators for display-time resolution', () => {
+  it('leaves unknown test locators for display-time resolution only when allowed', () => {
+    const unknown = document([{}, {
+      evidence: [{ kind: 'test', testId: 'not-supplied', aspect: 'outcome' }],
+      insufficiency: 'No supplied test covers this criterion.',
+    }]);
+    expect(validateFeedbackForAssignment(unknown, RUBRIC, TESTS, 4)).toMatchObject({
+      ok: false,
+      code: 'unknown_test_reference',
+    });
+    expect(
+      validateFeedbackForAssignment(unknown, RUBRIC, TESTS, 4, {
+        allowUnresolvedReferences: true,
+      }),
+    ).toMatchObject({ ok: true });
+  });
+
+  it('requires a gap note when no reference resolves', () => {
+    const unresolvable = document([{}, {
+      evidence: [{ kind: 'test', testId: 'not-supplied', aspect: 'outcome' }],
+      insufficiency: null,
+    }]);
+    expect(
+      validateFeedbackForAssignment(unresolvable, RUBRIC, TESTS, 4, {
+        allowUnresolvedReferences: true,
+      }),
+    ).toMatchObject({ ok: false, code: 'invalid_shape' });
+
     expect(
       validateFeedbackForAssignment(
         document([{}, {
           evidence: [{ kind: 'test', testId: 'not-supplied', aspect: 'outcome' }],
+          insufficiency: 'No supplied test exercises this criterion.',
         }]),
         RUBRIC,
         TESTS,
         4,
+        { allowUnresolvedReferences: true },
       ),
     ).toMatchObject({ ok: true });
   });

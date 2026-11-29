@@ -2,7 +2,9 @@ import type { AssignmentFormat } from './config';
 import {
   assignmentSnapshotStatements,
   getVersion,
+  listRubricCriteria,
 } from './repository';
+import { canonicalJson } from './json';
 import {
   coverageForCases,
   type AuthoringCheck,
@@ -209,15 +211,7 @@ export async function datasetPackageDigest(files: DatasetPackageFiles): Promise<
   return sha256Hex(new TextEncoder().encode(canonicalJson(contents)));
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const record = value as Record<string, unknown>;
-  return `{${Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
-    .join(',')}}`;
-}
+
 
 export async function importDatasetPackage(
   db: D1Database,
@@ -404,6 +398,27 @@ export async function listDatasets(db: D1Database): Promise<DatasetLibraryEntry[
     caseCount: row.case_count,
     updatedAt: row.updated_at,
   }));
+}
+
+export async function getDatasetRevisionHeader(
+  db: D1Database,
+  revisionId: string,
+): Promise<{ datasetId: string; packageRevision: string; status: 'draft' | 'frozen' } | null> {
+  const row = await db
+    .prepare(
+      `SELECT d.id AS dataset_id, r.package_revision, r.status
+       FROM dataset_revisions r JOIN datasets d ON d.id = r.dataset_id
+       WHERE r.id = ?`,
+    )
+    .bind(revisionId)
+    .first<{ dataset_id: string; package_revision: string; status: 'draft' | 'frozen' }>();
+  return row === null
+    ? null
+    : {
+        datasetId: row.dataset_id,
+        packageRevision: row.package_revision,
+        status: row.status,
+      };
 }
 
 export async function getDatasetRevision(
@@ -1049,6 +1064,7 @@ export interface StudyFeedbackIdentity {
   rubricVersionId: string;
   testSuiteVersionId: string;
   sourceBytes: number;
+  metadataBytes: number;
   evidenceBytes: number;
 }
 
@@ -1070,13 +1086,21 @@ export async function getStudyFeedbackIdentity(
               c.assignment_id, c.assignment_version_id,
               length(s.source) AS source_bytes,
               v.rubric_version_id, v.test_suite_version_id,
+              length(CAST(v.title AS BLOB)) + length(CAST(v.description AS BLOB))
+                + COALESCE(length(CAST(v.entry_point AS BLOB)), 0)
+                + (SELECT COALESCE(SUM(
+                    length(CAST(rc.criterion_id AS BLOB))
+                    + length(CAST(rc.description AS BLOB))
+                    + length(CAST(rc.expected_behavior AS BLOB))), 0)
+                   FROM rubric_criteria rc
+                   WHERE rc.rubric_version_id = v.rubric_version_id) AS metadata_bytes,
               (SELECT COALESCE(SUM(
-                  COALESCE(length(t.arguments_json), 0)
-                  + COALESCE(length(t.expected_return_json), 0)
-                  + COALESCE(length(tr.actual_json), 0)
-                  + COALESCE(length(tr.stdout), 0)
-                  + COALESCE(length(tr.stderr), 0)
-                  + COALESCE(length(tr.diagnostic), 0)), 0)
+                  COALESCE(length(CAST(t.arguments_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(t.expected_return_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.actual_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.stdout AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.stderr AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.diagnostic AS BLOB)), 0)), 0)
                FROM tests t
                JOIN test_results tr ON tr.run_id = s.frozen_run_id AND tr.test_id = t.test_id
                WHERE t.test_suite_version_id = v.test_suite_version_id) AS evidence_bytes
@@ -1096,6 +1120,7 @@ export async function getStudyFeedbackIdentity(
       source_bytes: number;
       rubric_version_id: string;
       test_suite_version_id: string;
+      metadata_bytes: number;
       evidence_bytes: number;
     }>();
   if (row === null || row.split !== split || row.frozen_run_id === null) {
@@ -1112,6 +1137,7 @@ export async function getStudyFeedbackIdentity(
     rubricVersionId: row.rubric_version_id,
     testSuiteVersionId: row.test_suite_version_id,
     sourceBytes: row.source_bytes,
+    metadataBytes: row.metadata_bytes,
     evidenceBytes: row.evidence_bytes,
   };
 }
@@ -1166,14 +1192,7 @@ export async function getStudyFeedbackRecord(
     }>();
   if (row === null) throw new DatasetNotFoundError();
 
-  const { results: criteria } = await db
-    .prepare(
-      `SELECT criterion_id, description, expected_behavior
-       FROM rubric_criteria WHERE rubric_version_id = ? ORDER BY position`,
-    )
-    .bind(identity.rubricVersionId)
-    .all<{ criterion_id: string; description: string; expected_behavior: string }>();
-
+  const criteria = await listRubricCriteria(db, identity.rubricVersionId);
   const { results: tests } = await db
     .prepare(
       `SELECT t.test_id, t.arguments_json, t.expected_return_json,
@@ -1205,11 +1224,7 @@ export async function getStudyFeedbackRecord(
       title: row.title,
       description: row.description,
       entryPoint: row.entry_point,
-      rubric: criteria.map((criterion) => ({
-        id: criterion.criterion_id,
-        description: criterion.description,
-        expectedBehavior: criterion.expected_behavior,
-      })),
+      rubric: criteria,
     },
     tests: tests.map((test) => ({
       id: test.test_id,

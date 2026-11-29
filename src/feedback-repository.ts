@@ -7,7 +7,7 @@ import {
 
 export type StoredFeedbackDocument = FeedbackDocument;
 
-export interface FeedbackTargetRow {
+export interface TargetDbRow {
   id: string;
   target_key: string;
   kind: 'ordinary' | 'study';
@@ -24,22 +24,7 @@ export interface FeedbackTargetRow {
   created_at: string;
 }
 
-interface TargetDbRow {
-  id: string;
-  target_key: string;
-  kind: 'ordinary' | 'study';
-  run_id: string | null;
-  dataset_revision_id: string | null;
-  dataset_submission_id: string | null;
-  study_use: 'pilot' | 'main' | null;
-  assignment_id: string;
-  assignment_version_id: string;
-  rubric_version_id: string;
-  test_suite_version_id: string;
-  evidence_projection_version: string;
-  evidence_digest: string;
-  created_at: string;
-}
+export type FeedbackTargetRow = TargetDbRow;
 
 interface AttemptDbRow {
   id: string;
@@ -142,7 +127,7 @@ export async function getTargetByKey(
     )
     .bind(targetKey)
     .first<TargetDbRow>();
-  return row === null ? null : toTargetRow(row);
+  return row;
 }
 
 /**
@@ -529,17 +514,6 @@ export async function loadFeedbackState(
   };
 }
 
-export async function findDraftTarget(
-  db: D1Database,
-  draftId: string,
-): Promise<{ id: string; targetId: string } | null> {
-  const row = await db
-    .prepare('SELECT id, target_id FROM feedback_drafts WHERE id = ?')
-    .bind(draftId)
-    .first<{ id: string; target_id: string }>();
-  return row === null ? null : { id: row.id, targetId: row.target_id };
-}
-
 /**
  * Appends a review revision only when the expected revision is still the
  * latest. Returns the new revision number, or throws with the newer one.
@@ -587,25 +561,6 @@ export async function insertReview(
     .bind(input.draftId)
     .first<{ revision: number }>();
   throw new StaleReviewError(latest?.revision ?? 0);
-}
-
-function toTargetRow(row: TargetDbRow): FeedbackTargetRow {
-  return {
-    id: row.id,
-    target_key: row.target_key,
-    kind: row.kind,
-    run_id: row.run_id,
-    dataset_revision_id: row.dataset_revision_id,
-    dataset_submission_id: row.dataset_submission_id,
-    study_use: row.study_use,
-    assignment_id: row.assignment_id,
-    assignment_version_id: row.assignment_version_id,
-    rubric_version_id: row.rubric_version_id,
-    test_suite_version_id: row.test_suite_version_id,
-    evidence_projection_version: row.evidence_projection_version,
-    evidence_digest: row.evidence_digest,
-    created_at: row.created_at,
-  };
 }
 
 function toAttemptView(row: AttemptDbRow, now: string): FeedbackAttemptView {

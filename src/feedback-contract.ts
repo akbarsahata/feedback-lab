@@ -93,7 +93,17 @@ export type FeedbackValidationCode =
   | 'snapshot_too_large'
   | 'criteria_mismatch'
   | 'source_range_out_of_bounds'
+  | 'unknown_test_reference'
   | 'unavailable_outcome_reference';
+
+export interface FeedbackValidationOptions {
+  /**
+   * Model output may contain well-formed locators that do not resolve against
+   * the supplied evidence (#6 owns repair). Human edits must only use
+   * references that actually exist.
+   */
+  allowUnresolvedReferences?: boolean;
+}
 
 export type FeedbackValidation =
   | { ok: true; feedback: FeedbackDocument }
@@ -101,15 +111,17 @@ export type FeedbackValidation =
 
 /**
  * Validates a parsed feedback document against the pinned rubric and evidence.
- * Exactly one row per criterion, in rubric order, is required. A test outcome
- * that is known to be unavailable can never be cited as observed behaviour.
+ * Exactly one row per criterion, in rubric order, is required. A row whose
+ * references all fail to resolve must explain the gap in an insufficiency note.
  */
 export function validateFeedbackForAssignment(
   value: unknown,
   rubric: RubricCriterion[],
   tests: TestAvailability[],
   sourceLineCount: number,
+  options: FeedbackValidationOptions = {},
 ): FeedbackValidation {
+  const allowUnresolved = options.allowUnresolvedReferences === true;
   const parsed = feedbackDocumentSchema.safeParse(value);
   if (!parsed.success) {
     return { ok: false, code: 'invalid_shape', message: 'The feedback shape is invalid.' };
@@ -134,24 +146,47 @@ export function validateFeedbackForAssignment(
         message: 'Feedback rows must follow the pinned rubric order without duplicates.',
       };
     }
+    let resolvable = false;
     for (const reference of criterion.evidence) {
       if (reference.kind === 'source') {
-        if (reference.startLine > sourceLineCount || reference.endLine > sourceLineCount) {
+        const inBounds = reference.startLine <= sourceLineCount
+          && reference.endLine <= sourceLineCount;
+        if (!inBounds && !allowUnresolved) {
           return {
             ok: false,
             code: 'source_range_out_of_bounds',
             message: 'A source reference points past the end of the submitted source.',
           };
         }
+        if (inBounds) resolvable = true;
         continue;
       }
-      if (reference.aspect === 'outcome' && availability.get(reference.testId) === false) {
+      const available = availability.get(reference.testId);
+      if (available === undefined && !allowUnresolved) {
+        return {
+          ok: false,
+          code: 'unknown_test_reference',
+          message: 'A test reference is not part of the supplied evidence.',
+        };
+      }
+      if (available !== undefined && (reference.aspect === 'expectation' || available)) {
+        resolvable = true;
+        continue;
+      }
+      if (available === false && reference.aspect === 'outcome') {
         return {
           ok: false,
           code: 'unavailable_outcome_reference',
           message: 'An unavailable test outcome cannot support an observed-behaviour claim.',
         };
       }
+    }
+    if (!resolvable && criterion.insufficiency === null) {
+      return {
+        ok: false,
+        code: 'invalid_shape',
+        message: 'A row with no available reference must explain what remains unknown.',
+      };
     }
   }
 

@@ -76,27 +76,40 @@ export type ProviderFailureCode =
   | 'provider_refusal'
   | 'invalid_response';
 
+export type ResponseCapture = 'buffered' | 'none' | 'too_large' | 'failed';
+
+export interface ProviderIdentifiers {
+  providerModel: string | null;
+  responseId: string | null;
+  requestId: string | null;
+}
+
 export type ProviderOutcome =
-  | {
+  | ({
       ok: true;
       outputText: string;
       rawBytes: Uint8Array;
-      providerModel: string | null;
-      responseId: string | null;
-      requestId: string | null;
-    }
-  | {
+      capture: 'buffered';
+    } & ProviderIdentifiers)
+  | ({
       ok: false;
       code: ProviderFailureCode;
       rawBytes: Uint8Array | null;
+      capture: ResponseCapture;
       httpStatus?: number;
-    };
-
-const encoder = new TextEncoder();
+    } & ProviderIdentifiers);
 
 /**
- * Calls the Responses API through an injectable transport. Every returned body
- * is kept as exact bytes so an unusable response can be archived unchanged.
+ * Bytes above this bound are not buffered or archived; they are reported as an
+ * explicitly uncaptured `too_large` response rather than consuming unbounded
+ * Worker memory. The parser budget is smaller, so a body between the two
+ * limits is still archived exactly and treated as unusable.
+ */
+export const FEEDBACK_MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Calls the Responses API through an injectable transport. Returned bodies are
+ * read through a bounded chunked reader; exact bytes are kept for the archive.
  */
 export async function callFeedbackProvider(
   transport: (request: Request) => Promise<Response>,
@@ -106,63 +119,148 @@ export async function callFeedbackProvider(
   try {
     response = await transport(request);
   } catch (error) {
-    if (isTimeout(error)) return { ok: false, code: 'provider_timeout', rawBytes: null };
-    return { ok: false, code: 'provider_error', rawBytes: null };
+    const code = isTimeout(error) ? 'provider_timeout' : 'provider_error';
+    return {
+      ok: false,
+      code,
+      rawBytes: null,
+      capture: 'none',
+      providerModel: null,
+      responseId: null,
+      requestId: null,
+    };
   }
 
-  let rawBytes: Uint8Array | null = null;
-  try {
-    rawBytes = new Uint8Array(await response.arrayBuffer());
-  } catch {
-    rawBytes = null;
-  }
   const requestId = response.headers.get('x-request-id') ?? response.headers.get('request-id');
+  const bounded = await readBoundedBody(response);
+  const identifiers: ProviderIdentifiers = {
+    providerModel: null,
+    responseId: null,
+    requestId,
+  };
 
-  if (!response.ok) {
-    return { ok: false, code: 'provider_error', rawBytes, httpStatus: response.status };
+  if (bounded.capture === 'too_large') {
+    return {
+      ok: false,
+      code: 'invalid_response',
+      rawBytes: null,
+      capture: 'too_large',
+      httpStatus: response.status,
+      ...identifiers,
+    };
   }
-  if (rawBytes === null) {
-    return { ok: false, code: 'invalid_response', rawBytes: null };
+  if (bounded.capture === 'failed' || bounded.bytes === null) {
+    return {
+      ok: false,
+      code: response.ok ? 'invalid_response' : 'provider_error',
+      rawBytes: null,
+      capture: bounded.capture,
+      httpStatus: response.status,
+      ...identifiers,
+    };
   }
+
+  const rawBytes = bounded.bytes;
   if (rawBytes.byteLength > FEEDBACK_MAX_RESPONSE_BYTES) {
-    return { ok: false, code: 'invalid_response', rawBytes };
+    return {
+      ok: false,
+      code: response.ok ? 'invalid_response' : 'provider_error',
+      rawBytes,
+      capture: 'buffered',
+      httpStatus: response.status,
+      ...identifiers,
+    };
   }
 
   let envelope: unknown;
   try {
     envelope = JSON.parse(new TextDecoder().decode(rawBytes));
   } catch {
-    return { ok: false, code: 'invalid_response', rawBytes };
+    return {
+      ok: false,
+      code: response.ok ? 'invalid_response' : 'provider_error',
+      rawBytes,
+      capture: 'buffered',
+      httpStatus: response.status,
+      ...identifiers,
+    };
   }
   if (!isRecord(envelope)) {
-    return { ok: false, code: 'invalid_response', rawBytes };
+    return {
+      ok: false,
+      code: response.ok ? 'invalid_response' : 'provider_error',
+      rawBytes,
+      capture: 'buffered',
+      httpStatus: response.status,
+      ...identifiers,
+    };
   }
-  if (isRecord(envelope.error)) {
-    return { ok: false, code: 'provider_error', rawBytes, httpStatus: response.status };
-  }
-  if (envelope.status === 'failed') {
-    return { ok: false, code: 'provider_error', rawBytes, httpStatus: response.status };
+
+  const withIds: ProviderIdentifiers = {
+    providerModel: typeof envelope.model === 'string' ? envelope.model : null,
+    responseId: typeof envelope.id === 'string' ? envelope.id : null,
+    requestId,
+  };
+  if (!response.ok || isRecord(envelope.error) || envelope.status === 'failed') {
+    return {
+      ok: false,
+      code: 'provider_error',
+      rawBytes,
+      capture: 'buffered',
+      httpStatus: response.status,
+      ...withIds,
+    };
   }
   if (envelope.status === 'incomplete') {
-    return { ok: false, code: 'provider_incomplete', rawBytes };
+    return { ok: false, code: 'provider_incomplete', rawBytes, capture: 'buffered', ...withIds };
   }
 
   const output = outputContent(envelope.output);
   if (output.refused) {
-    return { ok: false, code: 'provider_refusal', rawBytes };
+    return { ok: false, code: 'provider_refusal', rawBytes, capture: 'buffered', ...withIds };
   }
   if (output.text === null) {
-    return { ok: false, code: 'invalid_response', rawBytes };
+    return { ok: false, code: 'invalid_response', rawBytes, capture: 'buffered', ...withIds };
   }
 
   return {
     ok: true,
     outputText: output.text,
     rawBytes,
-    providerModel: typeof envelope.model === 'string' ? envelope.model : null,
-    responseId: typeof envelope.id === 'string' ? envelope.id : null,
-    requestId,
+    capture: 'buffered',
+    ...withIds,
   };
+}
+
+async function readBoundedBody(response: Response): Promise<{
+  bytes: Uint8Array | null;
+  capture: ResponseCapture;
+}> {
+  if (response.body === null) return { bytes: null, capture: 'none' };
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > FEEDBACK_MAX_CAPTURE_BYTES) {
+        await reader.cancel();
+        return { bytes: null, capture: 'too_large' };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { bytes: null, capture: 'failed' };
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, capture: 'buffered' };
 }
 
 function outputContent(output: unknown): { text: string | null; refused: boolean } {
@@ -188,8 +286,4 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isTimeout(error: unknown): boolean {
   return error instanceof Error
     && (error.name === 'TimeoutError' || error.name === 'AbortError');
-}
-
-export function bodyByteLength(text: string): number {
-  return encoder.encode(text).byteLength;
 }

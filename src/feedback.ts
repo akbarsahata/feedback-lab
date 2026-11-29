@@ -8,6 +8,8 @@ import {
   FEEDBACK_SCHEMA_VERSION,
   validateFeedbackForAssignment,
   type FeedbackDocument,
+  type RubricCriterion,
+  type TestAvailability,
 } from './feedback-contract';
 import {
   FEEDBACK_MAX_REQUEST_BYTES,
@@ -23,6 +25,7 @@ import {
   buildProviderRequest,
   callFeedbackProvider,
   FEEDBACK_PROMPT_VERSION,
+  FEEDBACK_PROVIDER_DEADLINE_MS,
   type ProviderFailureCode,
 } from './feedback-openai';
 import {
@@ -44,6 +47,8 @@ import {
 } from './feedback-repository';
 
 export const FEEDBACK_LEASE_MS = 90_000;
+/** Reserved for archiving and the guarded D1 commit after the provider call. */
+export const FEEDBACK_COMMIT_RESERVE_MS = 10_000;
 
 export type FeedbackFailureCode =
   | ProviderFailureCode
@@ -51,6 +56,7 @@ export type FeedbackFailureCode =
   | 'archive_failed'
   | 'oversize'
   | 'criteria_mismatch'
+  | 'unknown_test_reference'
   | 'unavailable_outcome_reference'
   | 'source_range_out_of_bounds'
   | 'snapshot_too_large'
@@ -66,6 +72,7 @@ export const FEEDBACK_FAILURE_MESSAGES: Record<FeedbackFailureCode, string> = {
   provider_refusal: 'The model declined to produce feedback.',
   invalid_response: 'The model returned unusable feedback.',
   criteria_mismatch: 'The model did not cover every rubric criterion.',
+  unknown_test_reference: 'A cited test is not part of the supplied evidence.',
   unavailable_outcome_reference: 'The model cited a test outcome that is unavailable.',
   source_range_out_of_bounds: 'The model cited source lines outside the submission.',
   snapshot_too_large: 'The generated feedback is too large to store.',
@@ -122,12 +129,25 @@ export async function readFeedback(
 ): Promise<FeedbackView> {
   const projection = await resolveFeedbackProjection(deps.db, target);
   const targetRow = await getTargetByKey(deps.db, projection.targetKey);
+  assertPinnedEvidence(targetRow, projection.digest);
   const state = await loadFeedbackState(
     deps.db,
     targetRow?.id ?? null,
     deps.now().toISOString(),
   );
   return { projection, state };
+}
+
+function assertPinnedEvidence(
+  targetRow: { evidence_digest: string } | null,
+  digest: string,
+): void {
+  if (targetRow !== null && targetRow.evidence_digest !== digest) {
+    throw new FeedbackTargetError(
+      'evidence_changed',
+      'The pinned feedback evidence changed and cannot be reconstructed.',
+    );
+  }
 }
 
 /**
@@ -210,12 +230,29 @@ export async function generateFeedback(
     return;
   }
 
-  const request = buildProviderRequest(body.bytes, apiKey, deps.deadlineMs);
+  const remainingLeaseMs = started.getTime() + leaseMs - deps.now().getTime();
+  const providerDeadlineMs = Math.min(
+    deps.deadlineMs ?? FEEDBACK_PROVIDER_DEADLINE_MS,
+    remainingLeaseMs - FEEDBACK_COMMIT_RESERVE_MS,
+  );
+  if (providerDeadlineMs <= 0) {
+    await finishAttemptFailure(deps.db, attemptId, 'lease_expired', deps.now().toISOString());
+    return;
+  }
+
+  const request = buildProviderRequest(body.bytes, apiKey, providerDeadlineMs);
   const outcome = await callFeedbackProvider(deps.transport, request);
 
   if (!outcome.ok) {
+    await recordAttemptProviderIds(deps.db, attemptId, {
+      providerModel: outcome.providerModel,
+      providerResponseId: outcome.responseId,
+      providerRequestId: outcome.requestId,
+    });
     if (outcome.rawBytes !== null) {
       await archiveUnusableResponse(deps, projection, attemptId, outcome.rawBytes);
+    } else if (outcome.capture === 'too_large' || outcome.capture === 'failed') {
+      await markResponseArchiveFailed(deps.db, attemptId);
     }
     await finishAttemptFailure(deps.db, attemptId, outcome.code, deps.now().toISOString());
     return;
@@ -256,17 +293,31 @@ function validateProviderOutput(
   } catch {
     return { ok: false, code: 'invalid_response' };
   }
+  const context = validationContext(projection);
   const result = validateFeedbackForAssignment(
     value,
-    projection.assignment.rubric,
-    projection.tests.map((test) => ({
-      id: test.id,
-      outcomeAvailable: test.outcome.available,
-    })),
-    projection.lines.length,
+    context.rubric,
+    context.tests,
+    context.lineCount,
+    { allowUnresolvedReferences: true },
   );
   if (result.ok) return { ok: true, feedback: result.feedback };
   return { ok: false, code: validationFailureCode(result.code) };
+}
+
+function validationContext(projection: FeedbackProjection): {
+  rubric: RubricCriterion[];
+  tests: TestAvailability[];
+  lineCount: number;
+} {
+  return {
+    rubric: projection.assignment.rubric,
+    tests: projection.tests.map((test) => ({
+      id: test.id,
+      outcomeAvailable: test.outcome.available,
+    })),
+    lineCount: projection.lines.length,
+  };
 }
 
 function validationFailureCode(
@@ -275,6 +326,7 @@ function validationFailureCode(
     | 'snapshot_too_large'
     | 'criteria_mismatch'
     | 'source_range_out_of_bounds'
+    | 'unknown_test_reference'
     | 'unavailable_outcome_reference',
 ): FeedbackFailureCode {
   return code === 'invalid_shape' ? 'invalid_response' : code;
@@ -325,23 +377,27 @@ export async function appendFeedbackReview(
   if (targetRow === null) {
     throw new FeedbackTargetError('not_found', 'That feedback draft does not exist.');
   }
+  assertPinnedEvidence(targetRow, projection.digest);
   const state = await loadFeedbackState(deps.db, targetRow.id, deps.now().toISOString());
   if (state.draft === null || state.draft.id !== submission.draftId) {
     throw new FeedbackTargetError('not_found', 'That feedback draft does not exist.');
+  }
+  const latestRevision = state.draft.reviews.at(-1)?.revisionNumber ?? 0;
+  if (submission.expectedRevision !== latestRevision) {
+    throw new StaleReviewError(latestRevision);
   }
 
   let effectiveJson: string | null = null;
   if (submission.decision === 'accept') {
     effectiveJson = JSON.stringify(state.draft.preReview);
   } else if (submission.decision === 'edit') {
+    const context = validationContext(projection);
     const validated = validateFeedbackForAssignment(
       submission.edit,
-      projection.assignment.rubric,
-      projection.tests.map((test) => ({
-        id: test.id,
-        outcomeAvailable: test.outcome.available,
-      })),
-      projection.lines.length,
+      context.rubric,
+      context.tests,
+      context.lineCount,
+      { allowUnresolvedReferences: false },
     );
     if (!validated.ok) {
       throw new FeedbackValidationError(

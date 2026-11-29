@@ -1,12 +1,12 @@
 # Feedback Lab
 
-Feedback Lab is the research platform for inspecting AI feedback on introductory Python assignments. The repository implements issue #1's **versioned assignment configuration**, issue #2's **isolated test runs**, issue #3's **script assignments plus generated JSON API docs**, and issue #4's **versioned paired datasets with researcher verification and held-out release**.
+Feedback Lab is the research platform for inspecting AI feedback on introductory Python assignments. The repository implements issue #1's **versioned assignment configuration**, issue #2's **isolated test runs**, issue #3's **script assignments plus generated JSON API docs**, issue #4's **versioned paired datasets with researcher verification and held-out release**, and issue #5's **direct AI feedback with append-only review**.
 
 A pre-approved researcher can sign in, create a Python **function** or **script** assignment with an ordered rubric and ordered tests, revise it, and open any saved configuration read-only. Every save that changes content creates immutable versions. A save based on an older active version is rejected instead of overwriting a newer one. A format switch creates a new assignment version and a new single-format test suite; existing runs keep their original format, source, expectations, and results.
 
 A researcher can also upload one synthetic UTF-8 Python file, launch the assignment's tests, and reopen line-numbered source and per-test evidence. A **Test run** pins the submission, assignment, rubric, test suite, Python release, runner artifact, and limits. Later edits do not change saved results.
 
-Paired datasets are now in scope: a researcher imports a package, verifies and signs off each case, records pinned study runs, freezes the revision, and releases held-out cases after the study protocol is locked. Feedback generation, same-run study resume, aggregate reporting, seeded library data, drafts, restore/branching, and automatic merging are intentionally out of scope.
+Paired datasets are now in scope: a researcher imports a package, verifies and signs off each case, records pinned study runs, freezes the revision, and releases held-out cases after the study protocol is locked. Direct AI feedback generation and review are also in scope for ordinary runs and frozen study submissions. Same-run study resume, aggregate reporting, seeded library data, assignment drafts, restore/branching, and automatic merging are intentionally out of scope.
 
 ## Stack
 

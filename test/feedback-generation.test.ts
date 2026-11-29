@@ -404,6 +404,60 @@ describe('ordinary feedback generation', () => {
     expect((await readFeedback(feedbackDeps(), target(runId))).state.draft?.preReview).toEqual(feedback);
   });
 
+  it('rejects a read when the persisted target digest no longer matches', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const target = { kind: 'ordinary' as const, runId };
+    const projection = await resolveFeedbackProjection(env.DB, target);
+    const feedback = validFeedback(projection);
+    await generateFeedback(
+      feedbackDeps({ transport: async () => completedEnvelope(feedback) }),
+      target,
+      user.id,
+    );
+
+    await env.DB.prepare(
+      'UPDATE feedback_targets SET evidence_digest = ? WHERE target_key = ?',
+    )
+      .bind('a-different-digest', `ordinary:${runId}`)
+      .run();
+
+    await expect(readFeedback(feedbackDeps(), target)).rejects.toMatchObject({
+      code: 'evidence_changed',
+    });
+  });
+
+  it('records provider identifiers from a failed envelope', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    await generateFeedback(
+      feedbackDeps({
+        transport: async () => new Response(
+          JSON.stringify({
+            id: 'resp_error',
+            model: 'test-model-error',
+            error: { message: 'The request was rejected.' },
+          }),
+          {
+            status: 500,
+            headers: { 'content-type': 'application/json', 'x-request-id': 'req_error' },
+          },
+        ),
+      }),
+      target(runId),
+      user.id,
+    );
+
+    const view = await readFeedback(feedbackDeps(), target(runId));
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'failed',
+      failureCode: 'provider_error',
+      providerModel: 'test-model-error',
+      providerResponseId: 'resp_error',
+      providerRequestId: 'req_error',
+    });
+  });
+
   it('rejects a nonexistent run with a not-found target error', async () => {
     await expect(
       resolveFeedbackProjection(env.DB, target('00000000-0000-0000-0000-000000000000')),

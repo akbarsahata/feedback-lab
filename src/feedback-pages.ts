@@ -13,11 +13,19 @@ import {
 import type {
   FeedbackAttemptView,
   FeedbackReviewView,
+  FeedbackStateView,
 } from './feedback-repository';
 import { escapeHtml, shell } from './html';
 import { formatTimestamp } from './pages';
 import { splitSourceLines } from './source-lines';
 import type { StudyCaseSummary } from './dataset-repository';
+import { criterionFieldName } from './feedback-form';
+import {
+  feedbackGenerationPath,
+  feedbackPathFor,
+  feedbackReviewPath,
+  studyFeedbackPath,
+} from './feedback-links';
 
 export interface FeedbackNotice {
   kind: 'ok' | 'warn' | 'error';
@@ -146,7 +154,7 @@ function attemptPanel(view: FeedbackView, options: FeedbackPageOptions): string 
   } else if (active !== undefined) {
     action = `<div class="alert alert-warn" role="status"><strong>Generation in progress.</strong> Attempt <span class="mono">${escapeHtml(active.id)}</span> holds the claim. Reload this page to see the result.</div>`;
   } else if (options.generationAvailable) {
-    action = `<form method="post" action="${escapeHtml(currentAction(view))}" class="actions">
+    action = `<form method="post" action="${escapeHtml(generationAction(view))}" class="actions">
       <input type="hidden" name="_csrf" value="${escapeHtml(options.csrfToken)}">
       <button class="primary" type="submit">${failed === undefined ? 'Generate feedback' : 'Retry generation'}</button>
     </form>`;
@@ -211,7 +219,11 @@ function draftPanel(
   const draft = view.state.draft!;
   const latest = draft.reviews.at(-1);
   const effective = latestEffective(draft) ?? draft.preReview;
-  const approved = latest === undefined || latest.decision !== 'reject';
+  const state = latest === undefined
+    ? 'pre-review'
+    : latest.decision === 'reject'
+      ? 'rejected'
+      : 'approved';
   const acceptLabel = draft.reviews.some((review) => review.decision === 'edit')
     ? 'Accept original'
     : 'Accept';
@@ -225,9 +237,11 @@ function draftPanel(
     ? ''
     : editing.criteria.map((criterion, index) => editRow(view, criterion, index)).join('');
 
-  const summary = approved
-    ? `<div class="alert alert-ok" role="status"><strong>${escapeHtml(decisionLabel(latest))}.</strong> Revision ${latest?.revisionNumber ?? 0} by ${escapeHtml(latest?.actor.email ?? '')} at ${escapeHtml(formatTimestamp(latest?.createdAt ?? draft.createdAt))}.</div>`
-    : '<div class="alert alert-warn" role="status"><strong>Rejected.</strong> No feedback is currently approved for this draft.</div>';
+  const summary = state === 'pre-review'
+    ? '<div class="alert" role="status"><strong>Pre-review feedback.</strong> No reviewer decision has been recorded yet.</div>'
+    : state === 'approved'
+      ? `<div class="alert alert-ok" role="status"><strong>${escapeHtml(decisionLabel(latest))}.</strong> Revision ${latest?.revisionNumber ?? 0} by ${escapeHtml(latest?.actor.email ?? '')} at ${escapeHtml(formatTimestamp(latest?.createdAt ?? draft.createdAt))}.</div>`
+      : '<div class="alert alert-warn" role="status"><strong>Rejected.</strong> No feedback is currently approved for this draft.</div>';
 
   const reviewForm = `<form method="post" action="${escapeHtml(reviewAction(view))}" class="stack">
   <input type="hidden" name="_csrf" value="${escapeHtml(user.csrfToken)}">
@@ -244,7 +258,7 @@ function draftPanel(
   return `<section class="panel end" id="draft">
   <div class="panel-top">
     <h2>Feedback draft</h2>
-    <span class="tag ${approved ? 'ok' : 'warn'}">${approved ? 'approved' : 'rejected'}</span>
+    <span class="tag ${state === 'approved' ? 'ok' : state === 'rejected' ? 'bad' : 'info'}">${escapeHtml(state)}</span>
   </div>
   <div class="pad">${summary}</div>
   ${rows}
@@ -263,9 +277,13 @@ function draftPanel(
 function readonlyRows(view: FeedbackView, document: FeedbackDocument): string {
   return document.criteria.map((criterion, index) => {
     const rubric = view.projection.assignment.rubric[index];
+    const resolvable = criterion.evidence.some((reference) =>
+      resolvesReference(view.projection, reference),
+    );
     return `<div class="row-card">
       <div class="row-head">
         <span class="row-title">${index + 1} · ${escapeHtml(rubric?.id ?? criterion.criterionId)}</span>
+        ${resolvable ? '' : '<span class="tag warn">insufficient evidence</span>'}
       </div>
       <p><strong>Finding.</strong> ${escapeHtml(criterion.finding)}</p>
       <p><strong>Next step.</strong> ${escapeHtml(criterion.nextStep)}</p>
@@ -275,30 +293,59 @@ function readonlyRows(view: FeedbackView, document: FeedbackDocument): string {
   }).join('');
 }
 
+function resolvesReference(
+  projection: FeedbackProjection,
+  reference: EvidenceReference,
+): boolean {
+  if (reference.kind === 'source') {
+    return reference.startLine <= projection.lines.length
+      && reference.endLine <= projection.lines.length;
+  }
+  const test = projection.tests.find((candidate) => candidate.id === reference.testId);
+  if (test === undefined) return false;
+  return reference.aspect === 'expectation' || test.outcome.available;
+}
+
 function editRow(
   view: FeedbackView,
   criterion: CriterionFeedback,
   index: number,
 ): string {
-  const name = (field: string) => `criteria[${index}][${field}]`;
-  const source = criterion.evidence.find(
+  const name = (field: string) => criterionFieldName(index, field);
+  const sources = criterion.evidence.filter(
     (reference): reference is Extract<EvidenceReference, { kind: 'source' }> =>
       reference.kind === 'source',
   );
+  const sourceFields = [...sources, null].map((source, position) => `<div class="wide fields">
+      <label>Source range ${position + 1} start
+        <input name="${escapeHtml(name('sourceStart'))}" inputmode="numeric" value="${source === null ? '' : source.startLine}">
+      </label>
+      <label>Source range ${position + 1} end
+        <input name="${escapeHtml(name('sourceEnd'))}" inputmode="numeric" value="${source === null ? '' : source.endLine}">
+      </label>
+    </div>`).join('');
   const selected = new Set(
     criterion.evidence
       .filter((reference) => reference.kind === 'test')
       .map((reference) => `${reference.testId}|${reference.aspect}`),
   );
+  const known = new Set<string>();
   const options = view.projection.tests.flatMap((test) => {
     const aspects = test.outcome.available
       ? (['expectation', 'outcome'] as const)
       : (['expectation'] as const);
     return aspects.map((aspect) => {
       const value = `${test.id}|${aspect}`;
+      known.add(value);
       return `<option value="${escapeHtml(value)}"${selected.has(value) ? ' selected' : ''}>${escapeHtml(test.id)} · ${aspect}</option>`;
     });
-  }).join('');
+  });
+  for (const value of selected) {
+    if (known.has(value)) continue;
+    options.push(
+      `<option value="${escapeHtml(value)}" selected>${escapeHtml(value)} · unresolved</option>`,
+    );
+  }
   const rubric = view.projection.assignment.rubric[index];
 
   return `<div class="row-card">
@@ -310,17 +357,12 @@ function editRow(
       <label class="wide">Next step
         <textarea name="${escapeHtml(name('nextStep'))}" rows="2">${escapeHtml(criterion.nextStep)}</textarea>
       </label>
-      <label class="wide">Insufficiency note (required when no evidence is selected)
+      <label class="wide">Insufficiency note (required when no evidence is selected or resolves)
         <textarea name="${escapeHtml(name('insufficiency'))}" rows="2">${escapeHtml(criterion.insufficiency ?? '')}</textarea>
       </label>
-      <label>Source start line
-        <input name="${escapeHtml(name('sourceStart'))}" inputmode="numeric" value="${source === undefined ? '' : source.startLine}">
-      </label>
-      <label>Source end line
-        <input name="${escapeHtml(name('sourceEnd'))}" inputmode="numeric" value="${source === undefined ? '' : source.endLine}">
-      </label>
+      ${sourceFields}
       <label class="wide">Test evidence (choose only supplied expectations or available outcomes)
-        <select name="${escapeHtml(name('testRef'))}" multiple size="${Math.min(8, Math.max(2, options.length))}">${options}</select>
+        <select name="${escapeHtml(name('testRef'))}" multiple size="${Math.min(8, Math.max(2, options.length))}">${options.join('')}</select>
       </label>
     </div>
   </div>`;
@@ -328,6 +370,9 @@ function editRow(
 
 function citation(projection: FeedbackProjection, reference: EvidenceReference): string {
   if (reference.kind === 'source') {
+    if (!resolvesReference(projection, reference)) {
+      return `<span class="muted">lines ${reference.startLine}–${reference.endLine} (unresolved)</span>`;
+    }
     return `<a href="#source-lines">lines ${reference.startLine}–${reference.endLine}</a>`;
   }
   const test = projection.tests.find((candidate) => candidate.id === reference.testId);
@@ -355,7 +400,11 @@ function reviewHistory(
       ? '<span class="muted">No approved feedback.</span>'
       : changes.length === 0
         ? '<span class="muted">No content change.</span>'
-        : `<ul class="small">${changes.map((change) => `<li>${escapeHtml(change)}</li>`).join('')}</ul>`;
+        : `<ul class="small">${changes.map((change) => `<li>${escapeHtml(change.summary)}
+            <details><summary class="small">before and after</summary>
+              <div class="small prewrap"><strong>Before:</strong> ${escapeHtml(change.before)}<br><strong>After:</strong> ${escapeHtml(change.after)}</div>
+            </details>
+          </li>`).join('')}</ul>`;
     return `<tr>
   <td>${review.revisionNumber}</td>
   <td><span class="tag ${review.decision === 'reject' ? 'bad' : 'ok'}">${escapeHtml(review.decision)}</span></td>
@@ -369,25 +418,60 @@ function reviewHistory(
   </table></div>`;
 }
 
-function describeChanges(before: FeedbackDocument, after: FeedbackDocument): string[] {
-  const changes: string[] = [];
+interface Change {
+  summary: string;
+  before: string;
+  after: string;
+}
+
+function describeChanges(before: FeedbackDocument, after: FeedbackDocument): Change[] {
+  const changes: Change[] = [];
   for (const [index, criterion] of after.criteria.entries()) {
     const previous = before.criteria[index];
     const label = criterion.criterionId;
     if (previous === undefined) {
-      changes.push(`${label}: row added`);
+      changes.push({
+        summary: `${label}: row added`,
+        before: '(no row)',
+        after: criterion.finding,
+      });
       continue;
     }
-    if (previous.finding !== criterion.finding) changes.push(`${label}: finding revised`);
-    if (previous.nextStep !== criterion.nextStep) changes.push(`${label}: next step revised`);
-    if (previous.insufficiency !== criterion.insufficiency) {
-      changes.push(`${label}: insufficiency note revised`);
+    const fields: { name: string; before: string | null; after: string | null }[] = [
+      { name: 'finding', before: previous.finding, after: criterion.finding },
+      { name: 'next step', before: previous.nextStep, after: criterion.nextStep },
+      {
+        name: 'insufficiency note',
+        before: previous.insufficiency,
+        after: criterion.insufficiency,
+      },
+    ];
+    for (const field of fields) {
+      if (field.before === field.after) continue;
+      changes.push({
+        summary: `${label}: ${field.name} revised`,
+        before: field.before ?? '(none)',
+        after: field.after ?? '(none)',
+      });
     }
-    if (JSON.stringify(previous.evidence) !== JSON.stringify(criterion.evidence)) {
-      changes.push(`${label}: evidence references changed`);
+    const previousEvidence = evidenceText(previous.evidence);
+    const nextEvidence = evidenceText(criterion.evidence);
+    if (previousEvidence !== nextEvidence) {
+      changes.push({
+        summary: `${label}: evidence references changed`,
+        before: previousEvidence,
+        after: nextEvidence,
+      });
     }
   }
   return changes;
+}
+
+function evidenceText(evidence: EvidenceReference[]): string {
+  if (evidence.length === 0) return '(none)';
+  return evidence.map((reference) => reference.kind === 'source'
+    ? `source lines ${reference.startLine}-${reference.endLine}`
+    : `test ${reference.testId} (${reference.aspect})`).join(', ');
 }
 
 function latestEffective(
@@ -408,16 +492,20 @@ function decisionLabel(review: FeedbackReviewView | undefined): string {
   return 'Feedback rejected';
 }
 
-function currentAction(view: FeedbackView): string {
+function generationAction(view: FeedbackView): string {
   const provenance = view.projection.provenance;
-  if (provenance.kind === 'study' && provenance.datasetRevisionId !== null) {
-    return `/datasets/${provenance.datasetRevisionId}/study/feedback/${provenance.datasetSubmissionId}?use=${provenance.studyUse}`;
-  }
-  return `/runs/${provenance.runId}/feedback`;
+  return feedbackGenerationPath(
+    feedbackPathFor(provenance),
+    provenance.kind === 'study' ? provenance.studyUse : null,
+  );
 }
 
 function reviewAction(view: FeedbackView): string {
-  return `${currentAction(view)}/review`;
+  const provenance = view.projection.provenance;
+  return feedbackReviewPath(
+    feedbackPathFor(provenance),
+    provenance.kind === 'study' ? provenance.studyUse : null,
+  );
 }
 
 export function studyFeedbackPickerPage(
@@ -437,7 +525,7 @@ export function studyFeedbackPickerPage(
       : functionCases.map((studyCase) => `<div class="row-card">
         <div class="row-head"><span class="row-title mono">${escapeHtml(studyCase.caseKey)}</span><span class="tag">function</span></div>
         <div class="actions">${studyCase.submissionIds.map((submissionId) =>
-          `<a class="button" href="/datasets/${escapeHtml(options.revisionId)}/study/feedback/${escapeHtml(submissionId)}?use=${use}">Open submission ${escapeHtml(submissionId.slice(0, 8))}</a>`).join('')}</div>
+          `<a class="button" href="${escapeHtml(feedbackGenerationPath(studyFeedbackPath(options.revisionId, submissionId), use))}">Open submission ${escapeHtml(submissionId.slice(0, 8))}</a>`).join('')}</div>
       </div>`).join('');
     return `<section class="panel">
       <div class="panel-top"><h2>${escapeHtml(label)}</h2><span class="tag">${functionCases.length} function cases</span></div>
@@ -460,4 +548,49 @@ ${section('Pilot · development', 'pilot', options.pilot)}
 ${mainSection}`;
 
   return shell({ title: 'Study feedback', user, body });
+}
+
+/**
+ * Shown when the pinned evidence exceeds the configured budget. The bulk
+ * evidence is not loaded, but attempt history and a retry action stay visible.
+ */
+export function oversizeFeedbackPage(
+  user: SessionUser,
+  options: {
+    backHref: string;
+    backLabel: string;
+    csrfToken: string;
+    retryHref: string;
+    generationAvailable: boolean;
+    message: string;
+    state: FeedbackStateView;
+  },
+): string {
+  const attempts = options.state.attempts;
+  const rows = attempts.length === 0
+    ? '<tr><td colspan="5" class="small muted">No generation attempt yet.</td></tr>'
+    : attempts.map((attempt) => attemptRow(attempt)).join('');
+  const retry = options.generationAvailable && options.state.draft === null
+    ? `<form method="post" action="${escapeHtml(options.retryHref)}" class="actions">
+        <input type="hidden" name="_csrf" value="${escapeHtml(options.csrfToken)}">
+        <button class="primary" type="submit">Retry generation</button>
+      </form>`
+    : '';
+  const body = `<div class="head">
+  <div>
+    <h1>Direct AI feedback</h1>
+    <p class="muted">The pinned evidence is too large to send to the configured model.</p>
+  </div>
+  <div class="actions"><a class="button" href="${escapeHtml(options.backHref)}">${escapeHtml(options.backLabel)}</a></div>
+</div>
+<div class="alert alert-error" role="alert"><strong>Evidence too large.</strong> ${escapeHtml(options.message)} No provider call was made.</div>
+<section class="panel">
+  <div class="panel-top"><h2>Generation attempts</h2><span class="tag">${attempts.length}</span></div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Attempt</th><th>Status</th><th>Model / prompt</th><th>Failure</th><th>Archive</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>
+  <div class="pad stack">${retry}</div>
+</section>`;
+  return shell({ title: 'Direct AI feedback', user, body });
 }

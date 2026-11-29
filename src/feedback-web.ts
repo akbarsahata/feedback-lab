@@ -1,16 +1,23 @@
 import { authenticatedPostError, type SessionUser } from './auth';
 import {
   DatasetNotFoundError,
+  getDatasetRevisionHeader,
   listStudyCases,
   type StudyCaseSummary,
   type StudyUse,
 } from './dataset-repository';
-import type { EvidenceReference, RubricCriterion } from './feedback-contract';
+import { parseFeedbackEditForm } from './feedback-form';
 import {
   FeedbackOversizeError,
   FeedbackTargetError,
   type FeedbackTarget,
 } from './feedback-evidence';
+import {
+  feedbackGenerationPath,
+  feedbackNoticePath,
+  ordinaryFeedbackPath,
+  studyFeedbackPath,
+} from './feedback-links';
 import {
   appendFeedbackReview,
   feedbackDepsFromEnv,
@@ -19,9 +26,17 @@ import {
   readFeedback,
   StaleReviewError,
   type FeedbackDeps,
-  type FeedbackView,
 } from './feedback';
-import { feedbackPage, studyFeedbackPickerPage, type FeedbackNotice } from './feedback-pages';
+import {
+  feedbackPage,
+  oversizeFeedbackPage,
+  studyFeedbackPickerPage,
+  type FeedbackNotice,
+} from './feedback-pages';
+import {
+  getTargetByKey,
+  loadFeedbackState,
+} from './feedback-repository';
 import type { FeedbackDocument } from './feedback-contract';
 import { formString } from './forms';
 import { requireResearcher } from './guard';
@@ -105,7 +120,13 @@ async function ordinaryPage(
     });
   }
   if (request.method !== 'POST') return methodNotAllowed('GET, POST');
-  return generateAndRedirect(request, session, deps, target, `/runs/${runId}/feedback`);
+  return generateAndRedirect(
+    request,
+    session,
+    deps,
+    target,
+    ordinaryFeedbackPath(runId),
+  );
 }
 
 async function ordinaryReviewAction(
@@ -119,7 +140,7 @@ async function ordinaryReviewAction(
   return review(request, session, deps, target, {
     backHref: `/runs/${runId}`,
     backLabel: 'Test run',
-    detailPath: `/runs/${runId}/feedback`,
+    detailPath: ordinaryFeedbackPath(runId),
   });
 }
 
@@ -145,7 +166,7 @@ async function studyDetailPage(
     });
   }
   if (request.method !== 'POST') return methodNotAllowed('GET, POST');
-  const detailPath = studyDetailPath(revisionId, submissionId, use);
+  const detailPath = studyFeedbackPath(revisionId, submissionId);
   return generateAndRedirect(request, session, deps, target, detailPath);
 }
 
@@ -168,7 +189,7 @@ async function studyReviewAction(
   return review(request, session, deps, target, {
     backHref: `/datasets/${revisionId}/study/feedback`,
     backLabel: 'Study submissions',
-    detailPath: studyDetailPath(revisionId, submissionId, use),
+    detailPath: studyFeedbackPath(revisionId, submissionId),
   });
 }
 
@@ -184,7 +205,15 @@ async function renderFeedback(
     expectedRevision?: number;
   } = {},
 ): Promise<Response> {
-  const view = await readFeedback(deps, target);
+  let view;
+  try {
+    view = await readFeedback(deps, target);
+  } catch (error) {
+    if (error instanceof FeedbackOversizeError) {
+      return renderOversize(session, deps, target, navigation, error);
+    }
+    throw error;
+  }
   return htmlResponse(
     feedbackPage(session, view, {
       ...navigation,
@@ -195,6 +224,45 @@ async function renderFeedback(
       expectedRevision: extra.expectedRevision,
     }),
   );
+}
+
+async function renderOversize(
+  session: SessionUser,
+  deps: FeedbackDeps,
+  target: FeedbackTarget,
+  navigation: { backHref: string; backLabel: string },
+  error: FeedbackOversizeError,
+): Promise<Response> {
+  const targetRow = await getTargetByKey(deps.db, error.identity.targetKey);
+  const state = await loadFeedbackState(
+    deps.db,
+    targetRow?.id ?? null,
+    deps.now().toISOString(),
+  );
+  return htmlResponse(
+    oversizeFeedbackPage(session, {
+      ...navigation,
+      csrfToken: session.csrfToken,
+      retryHref: targetGenerationPath(target),
+      generationAvailable: deps.model !== null && deps.apiKey !== null,
+      message: error.message,
+      state,
+    }),
+  );
+}
+
+function targetGenerationPath(target: FeedbackTarget): string {
+  if (target.kind === 'study') {
+    return feedbackGenerationPath(
+      studyFeedbackPath(target.revisionId, target.datasetSubmissionId),
+      target.use,
+    );
+  }
+  return ordinaryFeedbackPath(target.runId);
+}
+
+function targetUse(target: FeedbackTarget): StudyUse | null {
+  return target.kind === 'study' ? target.use : null;
 }
 
 async function generateAndRedirect(
@@ -210,7 +278,7 @@ async function generateAndRedirect(
     return blockedPage(session);
   }
   await generateFeedback(deps, target, session.id);
-  return redirect(`${detailPath}?notice=attempt`);
+  return redirect(feedbackNoticePath(detailPath, targetUse(target), 'attempt'));
 }
 
 async function review(
@@ -240,7 +308,7 @@ async function review(
 
   const view = await readFeedback(deps, target);
   const edit = decision === 'edit'
-    ? buildEditDocument(form, view.projection.assignment.rubric)
+    ? parseFeedbackEditForm(form, view.projection.assignment.rubric)
     : undefined;
 
   try {
@@ -250,7 +318,7 @@ async function review(
       decision,
       edit,
     });
-    return redirect(`${navigation.detailPath}?notice=saved`);
+    return redirect(feedbackNoticePath(navigation.detailPath, targetUse(target), 'saved'));
   } catch (error) {
     if (error instanceof StaleReviewError) {
       return reviewError(session, deps, target, navigation, {
@@ -293,44 +361,6 @@ async function reviewError(
   );
 }
 
-function buildEditDocument(
-  form: FormData,
-  rubric: RubricCriterion[],
-): FeedbackDocument {
-  const criteria = [];
-  for (let index = 0; index < rubric.length; index += 1) {
-    const name = (field: string) => `criteria[${index}][${field}]`;
-    const evidence: EvidenceReference[] = [];
-    const startText = formString(form, name('sourceStart')).trim();
-    const endText = formString(form, name('sourceEnd')).trim();
-    if (startText !== '' || endText !== '') {
-      evidence.push({
-        kind: 'source',
-        startLine: Number.parseInt(startText, 10),
-        endLine: Number.parseInt(endText, 10),
-      });
-    }
-    for (const value of form.getAll(name('testRef'))) {
-      if (typeof value !== 'string') continue;
-      const separator = value.lastIndexOf('|');
-      if (separator <= 0) continue;
-      const testId = value.slice(0, separator);
-      const aspect = value.slice(separator + 1);
-      if (aspect !== 'expectation' && aspect !== 'outcome') continue;
-      evidence.push({ kind: 'test', testId, aspect });
-    }
-    const insufficiency = formString(form, name('insufficiency')).trim();
-    criteria.push({
-      criterionId: rubric[index]?.id ?? '',
-      finding: formString(form, name('finding')),
-      nextStep: formString(form, name('nextStep')),
-      evidence,
-      insufficiency: insufficiency === '' ? null : insufficiency,
-    });
-  }
-  return { criteria } as FeedbackDocument;
-}
-
 async function studyPickerPage(
   request: Request,
   session: SessionUser,
@@ -338,6 +368,14 @@ async function studyPickerPage(
   revisionId: string,
 ): Promise<Response> {
   if (request.method !== 'GET') return methodNotAllowed('GET');
+  return loadPicker(session, env, revisionId);
+}
+
+async function loadPicker(
+  session: SessionUser,
+  env: Env,
+  revisionId: string,
+): Promise<Response> {
   let pilot: StudyCaseSummary[];
   try {
     pilot = await listStudyCases(env.DB, revisionId, 'pilot');
@@ -354,29 +392,20 @@ async function studyPickerPage(
     if (!(error instanceof DatasetNotFoundError)) throw error;
   }
 
-  const header = await env.DB
-    .prepare(
-      `SELECT d.id AS dataset_id, r.package_revision
-       FROM dataset_revisions r JOIN datasets d ON d.id = r.dataset_id
-       WHERE r.id = ?`,
-    )
-    .bind(revisionId)
-    .first<{ dataset_id: string; package_revision: string }>();
-  if (header === null) return notFoundPage(session, 'That frozen dataset revision is not available.');
+  const header = await getDatasetRevisionHeader(env.DB, revisionId);
+  if (header === null) {
+    return notFoundPage(session, 'That frozen dataset revision is not available.');
+  }
 
   return htmlResponse(
     studyFeedbackPickerPage(session, {
       revisionId,
-      datasetId: header.dataset_id,
-      packageRevision: header.package_revision,
+      datasetId: header.datasetId,
+      packageRevision: header.packageRevision,
       pilot,
       main,
     }),
   );
-}
-
-function studyDetailPath(revisionId: string, submissionId: string, use: StudyUse): string {
-  return `/datasets/${revisionId}/study/feedback/${submissionId}?use=${use}`;
 }
 
 function studyUse(request: Request): StudyUse | null {

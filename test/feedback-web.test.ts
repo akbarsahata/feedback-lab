@@ -67,17 +67,17 @@ function editFields(
       : criterion.finding;
     fields[`criteria[${index}][nextStep]`] = criterion.nextStep;
     fields[`criteria[${index}][insufficiency]`] = criterion.insufficiency ?? '';
-    const source = criterion.evidence.find(
+    const sources = criterion.evidence.filter(
       (reference): reference is Extract<typeof reference, { kind: 'source' }> =>
         reference.kind === 'source',
     );
-    if (source !== undefined) {
+    if (sources.length > 0) {
       fields[`criteria[${index}][sourceStart]`] = options.badSourceRange
-        ? '99'
-        : String(source.startLine);
+        ? ['99']
+        : sources.map((source) => String(source.startLine));
       fields[`criteria[${index}][sourceEnd]`] = options.badSourceRange
-        ? '99'
-        : String(source.endLine);
+        ? ['99']
+        : sources.map((source) => String(source.endLine));
     }
     const testRefs = criterion.evidence
       .filter((reference) => reference.kind === 'test')
@@ -229,12 +229,64 @@ describe('feedback review decisions', () => {
     });
   });
 
+  it('retains every submitted source range when only the text changes', async () => {
+    const researcher = await signIn(await seedUser());
+    const { runId } = await completeRun(
+      await createFunctionVersion(researcher.user.id),
+      researcher.user.id,
+    );
+    const target: FeedbackTarget = { kind: 'ordinary', runId };
+    const projection = await resolveFeedbackProjection(env.DB, target);
+    const feedback = validFeedback(projection, (row, index) => index === 0
+      ? {
+          evidence: [
+            { kind: 'source', startLine: 1, endLine: 1 },
+            { kind: 'source', startLine: 2, endLine: 2 },
+          ],
+        }
+      : {});
+    await generateFeedback(
+      feedbackDeps({ transport: async () => completedEnvelope(feedback) }),
+      target,
+      researcher.user.id,
+    );
+    const view = await readFeedback(feedbackDeps(), target);
+    const fixture = {
+      runId,
+      target,
+      draftId: view.state.draft!.id,
+      feedback: view.state.draft!.preReview,
+    };
+
+    const response = await postForm(
+      REVIEW_PATH(runId),
+      reviewFields(fixture, 0, 'edit', editFields(fixture.feedback, {
+        finding: 'Only the text changed.',
+      })),
+      researcher,
+    );
+    expect(response.status).toBe(303);
+    const updated = await readFeedback(feedbackDeps(), target);
+    expect(updated.state.draft?.reviews.at(-1)?.effective?.criteria[0]?.evidence).toEqual([
+      { kind: 'source', startLine: 1, endLine: 1 },
+      { kind: 'source', startLine: 2, endLine: 2 },
+    ]);
+  });
+
   it('keeps the second editor’s form on a stale save and never auto-applies it', async () => {
     const first = await signIn(await seedUser());
     const second = await signIn(await seedUser());
     const fixture = await draftFixture(first);
 
     await postForm(REVIEW_PATH(fixture.runId), reviewFields(fixture, 0, 'accept'), first);
+
+    const staleInvalid = await postForm(
+      REVIEW_PATH(fixture.runId),
+      reviewFields(fixture, 0, 'edit', editFields(fixture.feedback, { badSourceRange: true })),
+      second,
+    );
+    expect(staleInvalid.status).toBe(409);
+    expect(await staleInvalid.text()).toContain('Revision 1 is now the latest');
 
     const stale = await postForm(
       REVIEW_PATH(fixture.runId),
@@ -284,8 +336,7 @@ describe('feedback review decisions', () => {
     const noEvidence = editFields(fixture.feedback);
     noEvidence['criteria[0][sourceStart]'] = '';
     noEvidence['criteria[0][sourceEnd]'] = '';
-    noEvidence['criteria[0][insufficiency]'] = '';
-    const blank = await postForm(
+    noEvidence['criteria[0][insufficiency]'] = '';    const blank = await postForm(
       REVIEW_PATH(fixture.runId),
       reviewFields(fixture, 0, 'edit', noEvidence),
       researcher,
@@ -350,6 +401,88 @@ describe('feedback UI and generation entry points', () => {
     expect(html).toContain('The model provider could not complete the request.');
     expect(html).not.toContain(canary);
     expect(html).not.toContain('raw request');
+  });
+
+  it('keeps use on study generation redirects and review form actions', async () => {
+    const researcher = await signIn(await seedUser());
+    const dataset = await frozenDataset(researcher.user.id);
+    const studyCase = dataset.pilot.find((candidate) => candidate.format === 'function')!;
+    const submissionId = studyCase.submissionIds[0]!;
+    const target: FeedbackTarget = {
+      kind: 'study',
+      revisionId: dataset.revisionId,
+      datasetSubmissionId: submissionId,
+      use: 'pilot',
+    };
+    const projection = await resolveFeedbackProjection(env.DB, target);
+    const feedback = validFeedback(projection);
+    const deps = feedbackDeps({
+      transport: async () => completedEnvelope(feedback),
+    });
+    const basePath = `/datasets/${dataset.revisionId}/study/feedback/${submissionId}`;
+
+    const post = await handleFeedbackHtml(
+      requestFor(`${basePath}?use=pilot`, researcher, 'POST', new URLSearchParams({
+        _csrf: researcher.csrfToken,
+      }).toString()),
+      env,
+      basePath,
+      deps,
+    );
+    expect(post?.status).toBe(303);
+    expect(post?.headers.get('location')).toBe(
+      `${basePath}?use=pilot&notice=attempt`,
+    );
+
+    const page = await handleFeedbackHtml(
+      requestFor(`${basePath}?use=pilot`, researcher),
+      env,
+      basePath,
+      deps,
+    );
+    const html = await page!.text();
+    expect(html).toContain(`${basePath}/review?use=pilot`);
+    expect(html).toContain('Finding for inclusive-bounds.');
+  });
+
+  it('shows an oversize attempt page with a retry action', async () => {
+    const researcher = await signIn(await seedUser());
+    const { runId } = await completeRun(
+      await createFunctionVersion(researcher.user.id),
+      researcher.user.id,
+    );
+    await env.DB.prepare(
+      `UPDATE test_results SET stderr = ? WHERE run_id = ?`,
+    )
+      .bind('x'.repeat(600 * 1024), runId)
+      .run();
+    const deps = feedbackDeps({
+      transport: async () => {
+        throw new Error('Oversize evidence must not reach the provider.');
+      },
+    });
+
+    const post = await handleFeedbackHtml(
+      requestFor(FEEDBACK_PATH(runId), researcher, 'POST', new URLSearchParams({
+        _csrf: researcher.csrfToken,
+      }).toString()),
+      env,
+      FEEDBACK_PATH(runId),
+      deps,
+    );
+    expect(post?.status).toBe(303);
+
+    const page = await handleFeedbackHtml(
+      requestFor(FEEDBACK_PATH(runId), researcher),
+      env,
+      FEEDBACK_PATH(runId),
+      deps,
+    );
+    expect(page?.status).toBe(200);
+    const html = await page!.text();
+    expect(html).toContain('Evidence too large.');
+    expect(html).toContain('Retry generation');
+    expect(html).toContain('This evidence is larger than the feedback model can accept.');
   });
 
   it('never generates on a GET and offers feedback only for eligible runs', async () => {

@@ -5,6 +5,8 @@ import {
   type StudyUse,
 } from './dataset-repository';
 import type { RubricCriterion } from './feedback-contract';
+import { canonicalJson } from './json';
+import { listRubricCriteria } from './repository';
 import {
   EXECUTION_OUTCOMES,
   type ExecutionTestStatus,
@@ -154,6 +156,7 @@ interface OrdinaryPreflightRow {
   test_suite_version_id: string;
   dataset_attempt: number;
   source_bytes: number;
+  metadata_bytes: number;
   evidence_bytes: number;
 }
 
@@ -189,15 +192,13 @@ export async function resolveFeedbackProjection(
   if (preflight.format !== 'function') {
     throw new FeedbackTargetError('not_found', 'Only function submissions can receive feedback.');
   }
-  if (preflight.sourceBytes + preflight.evidenceBytes > FEEDBACK_MAX_EVIDENCE_BYTES) {
-    const digest = await sha256Hex(
-      new TextEncoder().encode(
-        `oversize:${preflight.identity.targetKey}:${FEEDBACK_PROJECTION_VERSION}`,
-      ),
-    );
+  if (
+    preflight.sourceBytes + preflight.metadataBytes + preflight.evidenceBytes
+    > FEEDBACK_MAX_EVIDENCE_BYTES
+  ) {
     throw new FeedbackOversizeError(
       'This evidence is larger than the feedback model can accept.',
-      { ...preflight.identity, digest },
+      await oversizeIdentity(preflight.identity),
     );
   }
 
@@ -210,9 +211,31 @@ export async function resolveFeedbackProjection(
 async function finalizeProjection(
   projection: FeedbackProjection,
 ): Promise<FeedbackProjection> {
+  if (
+    new TextEncoder().encode(projection.modelInputJson).byteLength
+    > FEEDBACK_MAX_EVIDENCE_BYTES
+  ) {
+    throw new FeedbackOversizeError(
+      'This evidence is larger than the feedback model can accept.',
+      await oversizeIdentity(projection),
+    );
+  }
   return {
     ...projection,
     digest: await sha256Hex(new TextEncoder().encode(projection.modelInputJson)),
+  };
+}
+
+async function oversizeIdentity(
+  identity: FeedbackTargetIdentity,
+): Promise<FeedbackTargetIdentity> {
+  return {
+    ...identity,
+    digest: await sha256Hex(
+      new TextEncoder().encode(
+        `oversize:${identity.targetKey}:${identity.projectionVersion}`,
+      ),
+    ),
   };
 }
 
@@ -223,6 +246,7 @@ async function loadPreflight(
   identity: FeedbackTargetIdentity;
   format: 'function' | 'script';
   sourceBytes: number;
+  metadataBytes: number;
   evidenceBytes: number;
 }> {
   if (target.kind === 'study') {
@@ -260,6 +284,7 @@ async function loadPreflight(
       },
       format: identity.format,
       sourceBytes: identity.sourceBytes,
+      metadataBytes: identity.metadataBytes,
       evidenceBytes: identity.evidenceBytes,
     };
   }
@@ -270,13 +295,21 @@ async function loadPreflight(
               r.rubric_version_id, r.test_suite_version_id,
               EXISTS (SELECT 1 FROM dataset_attempts a WHERE a.run_id = r.id) AS dataset_attempt,
               length(s.source) AS source_bytes,
+              length(CAST(v.title AS BLOB)) + length(CAST(v.description AS BLOB))
+                + COALESCE(length(CAST(v.entry_point AS BLOB)), 0)
+                + (SELECT COALESCE(SUM(
+                    length(CAST(rc.criterion_id AS BLOB))
+                    + length(CAST(rc.description AS BLOB))
+                    + length(CAST(rc.expected_behavior AS BLOB))), 0)
+                   FROM rubric_criteria rc
+                   WHERE rc.rubric_version_id = v.rubric_version_id) AS metadata_bytes,
               (SELECT COALESCE(SUM(
-                  COALESCE(length(t.arguments_json), 0)
-                  + COALESCE(length(t.expected_return_json), 0)
-                  + COALESCE(length(tr.actual_json), 0)
-                  + COALESCE(length(tr.stdout), 0)
-                  + COALESCE(length(tr.stderr), 0)
-                  + COALESCE(length(tr.diagnostic), 0)), 0)
+                  COALESCE(length(CAST(t.arguments_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(t.expected_return_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.actual_json AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.stdout AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.stderr AS BLOB)), 0)
+                  + COALESCE(length(CAST(tr.diagnostic AS BLOB)), 0)), 0)
                FROM tests t
                JOIN test_results tr ON tr.run_id = r.id AND tr.test_id = t.test_id
                WHERE t.test_suite_version_id = r.test_suite_version_id) AS evidence_bytes
@@ -314,6 +347,7 @@ async function loadPreflight(
     },
     format: row.format,
     sourceBytes: row.source_bytes,
+    metadataBytes: row.metadata_bytes,
     evidenceBytes: row.evidence_bytes,
   };
 }
@@ -345,7 +379,7 @@ async function loadOrdinaryProjection(
   if (run === null) throw targetNotFound();
 
   const [criteria, tests] = await Promise.all([
-    loadRubric(db, run.rubric_version_id),
+    listRubricCriteria(db, run.rubric_version_id),
     db
       .prepare(
         `SELECT t.test_id, t.position, t.arguments_json, t.expected_return_json,
@@ -509,7 +543,7 @@ function buildProjection(input: {
         : { available: false, status: test.outcome.status },
     })),
   };
-  const modelInputJson = stableJson(modelInput);
+  const modelInputJson = canonicalJson(modelInput);
   return {
     targetKey: input.targetKey,
     projectionVersion: FEEDBACK_PROJECTION_VERSION,
@@ -526,35 +560,8 @@ function buildProjection(input: {
 }
 
 
-function loadRubric(db: D1Database, rubricVersionId: string): Promise<RubricCriterion[]> {
-  return db
-    .prepare(
-      `SELECT criterion_id, description, expected_behavior
-       FROM rubric_criteria WHERE rubric_version_id = ? ORDER BY position`,
-    )
-    .bind(rubricVersionId)
-    .all<{ criterion_id: string; description: string; expected_behavior: string }>()
-    .then(({ results }) =>
-      results.map((criterion) => ({
-        id: criterion.criterion_id,
-        description: criterion.description,
-        expectedBehavior: criterion.expected_behavior,
-      })),
-    );
-}
-
 function decodeSource(bytes: ArrayBuffer): string {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(new Uint8Array(bytes));
-}
-
-function stableJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
-  const record = value as Record<string, unknown>;
-  return `{${Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
-    .join(',')}}`;
 }
 
 function targetNotFound(): FeedbackTargetError {
