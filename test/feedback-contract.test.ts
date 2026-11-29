@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  FEEDBACK_JSON_SCHEMA,
   validateFeedbackForAssignment,
   type FeedbackDocument,
   type RubricCriterion,
@@ -31,6 +32,14 @@ function document(overrides: Partial<FeedbackDocument['criteria'][number]>[] = [
 }
 
 describe('feedback contract', () => {
+  it('declares explicit string types for Structured Outputs citation enums', () => {
+    const [source, test] = FEEDBACK_JSON_SCHEMA.properties.criteria.items
+      .properties.evidence.items.anyOf;
+    expect(source.properties.kind).toEqual({ type: 'string', enum: ['source'] });
+    expect(test.properties.kind).toEqual({ type: 'string', enum: ['test'] });
+    expect(test.properties.aspect).toEqual({ type: 'string', enum: ['expectation', 'outcome'] });
+  });
+
   it('accepts one ordered row per criterion with evidence and a gap note', () => {
     const result = validateFeedbackForAssignment(document(), RUBRIC, TESTS, 4);
     expect(result.ok).toBe(true);

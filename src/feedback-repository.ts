@@ -178,15 +178,10 @@ export async function findOrCreateTarget(
   return target;
 }
 
-export type ClaimResult =
-  | { kind: 'claimed'; attemptId: string }
-  | { kind: 'draft'; draftId: string }
-  | { kind: 'active'; attemptId: string };
-
 /**
  * Expires elapsed claims, then inserts the next claim only when the target has
  * no draft and no live generating attempt. The partial unique index makes a
- * concurrent loser return the winner's state without calling the provider.
+ * concurrent loser return null without calling the provider.
  */
 export async function claimAttempt(
   db: D1Database,
@@ -199,14 +194,8 @@ export async function claimAttempt(
     leaseExpiresAt: string;
   },
   now: string,
-): Promise<ClaimResult> {
+): Promise<string | null> {
   await expireTargetAttempts(db, targetId, now);
-
-  const draft = await db
-    .prepare('SELECT id FROM feedback_drafts WHERE target_id = ?')
-    .bind(targetId)
-    .first<{ id: string }>();
-  if (draft !== null) return { kind: 'draft', draftId: draft.id };
 
   const attemptId = crypto.randomUUID();
   const result = await db
@@ -235,24 +224,7 @@ export async function claimAttempt(
       targetId,
     )
     .run();
-  if ((result.meta.changes ?? 0) > 0) return { kind: 'claimed', attemptId };
-
-  const existingDraft = await db
-    .prepare('SELECT id FROM feedback_drafts WHERE target_id = ?')
-    .bind(targetId)
-    .first<{ id: string }>();
-  if (existingDraft !== null) return { kind: 'draft', draftId: existingDraft.id };
-
-  const active = await db
-    .prepare(
-      `SELECT id FROM feedback_attempts
-       WHERE target_id = ? AND status = 'generating'
-       ORDER BY created_at DESC LIMIT 1`,
-    )
-    .bind(targetId)
-    .first<{ id: string }>();
-  if (active === null) throw new Error('The feedback claim could not be established.');
-  return { kind: 'active', attemptId: active.id };
+  return result.meta.changes > 0 ? attemptId : null;
 }
 
 export async function recordRequestArchive(

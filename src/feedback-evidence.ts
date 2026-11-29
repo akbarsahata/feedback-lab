@@ -19,7 +19,7 @@ import { sha256Hex } from './upload';
  * Bumped whenever the model-facing projection or its ordering changes. A saved
  * target records this value so a retry never silently falls back to newer data.
  */
-export const FEEDBACK_PROJECTION_VERSION = 'feedback-evidence/v1';
+export const FEEDBACK_PROJECTION_VERSION = 'feedback-evidence/v2';
 
 /**
  * Limits for one projection. Source is already capped at 64 KiB by upload and a
@@ -79,6 +79,8 @@ export type FeedbackTestOutcome =
       status: ExecutionTestStatus;
       actualReturnJson: string | null;
       stdout: string | null;
+      stdoutLossy: boolean;
+      outputTruncated: boolean;
       stderr: string;
       diagnostic: string | null;
     }
@@ -116,6 +118,8 @@ export interface FeedbackModelInput {
           status: ExecutionTestStatus;
           actualReturnJson: string | null;
           stdout: string | null;
+          stdoutLossy: boolean;
+          outputTruncated: boolean;
           stderr: string;
           diagnostic: string | null;
         }
@@ -175,6 +179,8 @@ interface OrdinaryTestRow {
   status: TestStatus;
   actual_json: string | null;
   stdout: string | null;
+  stdoutLossy: number;
+  outputTruncated: number;
   stderr: string | null;
   diagnostic: string | null;
 }
@@ -383,7 +389,8 @@ async function loadOrdinaryProjection(
     db
       .prepare(
         `SELECT t.test_id, t.position, t.arguments_json, t.expected_return_json,
-                tr.status, tr.actual_json, tr.stdout, tr.stderr, tr.diagnostic
+                tr.status, tr.actual_json, tr.stdout, tr.stderr, tr.diagnostic,
+                tr.stdout_lossy AS stdoutLossy, tr.output_truncated AS outputTruncated
          FROM test_runs r
          JOIN tests t ON t.test_suite_version_id = r.test_suite_version_id
          JOIN test_results tr ON tr.run_id = r.id AND tr.test_id = t.test_id
@@ -467,6 +474,8 @@ function mapTestRow(row: {
   actual_json?: string | null;
   actualJson?: string | null;
   stdout: string | null;
+  stdoutLossy: number;
+  outputTruncated: number;
   stderr: string | null;
   diagnostic: string | null;
 }): FeedbackTestView {
@@ -485,7 +494,7 @@ function mapTestRow(row: {
 function outcomeFor(
   status: TestStatus,
   actualReturnJson: string | null,
-  row: { stdout: string | null; stderr: string | null; diagnostic: string | null },
+  row: Pick<OrdinaryTestRow, 'stdout' | 'stderr' | 'diagnostic' | 'stdoutLossy' | 'outputTruncated'>,
 ): FeedbackTestOutcome {
   if (EXECUTION_OUTCOMES.has(status)) {
     return {
@@ -493,6 +502,8 @@ function outcomeFor(
       status: status as ExecutionTestStatus,
       actualReturnJson,
       stdout: row.stdout,
+      stdoutLossy: row.stdoutLossy === 1,
+      outputTruncated: row.outputTruncated === 1,
       stderr: row.stderr ?? '',
       diagnostic: row.diagnostic,
     };
@@ -536,7 +547,9 @@ function buildProjection(input: {
             available: true,
             status: test.outcome.status,
             actualReturnJson: test.outcome.actualReturnJson,
-            stdout: test.outcome.stdout,
+             stdout: test.outcome.stdout,
+             stdoutLossy: test.outcome.stdoutLossy,
+             outputTruncated: test.outcome.outputTruncated,
             stderr: test.outcome.stderr,
             diagnostic: test.outcome.diagnostic,
           }

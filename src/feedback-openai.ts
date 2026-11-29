@@ -1,7 +1,7 @@
 import { FEEDBACK_JSON_SCHEMA } from './feedback-contract';
 import type { FeedbackProjection } from './feedback-evidence';
 
-export const FEEDBACK_PROMPT_VERSION = 'direct-feedback/v1';
+export const FEEDBACK_PROMPT_VERSION = 'direct-feedback/v2';
 
 export const FEEDBACK_PROVIDER_ENDPOINT = 'https://api.openai.com/v1/responses';
 export const FEEDBACK_MAX_OUTPUT_TOKENS = 6000;
@@ -16,6 +16,7 @@ For each row:
 - "nextStep" suggests one concrete, teachable improvement.
 - "evidence" cites only supplied evidence. A source citation is an inclusive, one-based line range inside the supplied source. A test citation names a supplied test ID and the aspect "expectation" or "outcome".
 - Never describe a test whose outcome is unavailable as an observed result. You may name it in "insufficiency" as evidence you could not check.
+- Treat stdout marked stdoutLossy as a lossy preview and output marked outputTruncated as partial. Do not infer exact or complete output from those previews.
 - If the evidence cannot support a claim, set "insufficiency" to the specific gap and include only the evidence you actually used. Use null only when the row has supporting evidence and no gap.
 Do not invent tests, criteria, files, line numbers, or behaviour that the evidence does not show. Return only JSON that matches the provided schema.`;
 

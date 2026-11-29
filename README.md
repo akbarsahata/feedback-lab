@@ -223,7 +223,7 @@ The server resolves and pins the evidence for every feedback operation. The mode
 
 A reviewable draft contains exactly one row per rubric criterion, in rubric order. Each row has a finding, a next step, evidence references and/or an insufficiency note. Source citations are inclusive one-based line ranges; test citations name a supplied test ID and the aspect `expectation` or `outcome`. A known-unavailable outcome cannot be cited as observed support. Unknown test locators are rendered plainly rather than linked or marked verified (deeper reference verification belongs to #6).
 
-Generation uses the OpenAI Responses API with `store: false`, strict JSON Schema Structured Outputs, no tools, a fixed 45-second provider deadline, and no automatic retry or truncation. `FEEDBACK_MODEL` and the `OPENAI_API_KEY` Worker secret must both be present. Without them, generation is unavailable but saved drafts and reviews still work. Each attempt records the model ID, prompt version, schema version, provider response/request IDs when available, timing, and a small safe failure code. A usable draft blocks regeneration, including after a reject. Concurrent posts share one live claim; expired claims are shown as retryable and can never publish a late draft.
+Generation uses the OpenAI Responses API with `store: false`, strict JSON Schema Structured Outputs, no tools, a provider deadline of at most 45 seconds, and no automatic retry or truncation. `FEEDBACK_MODEL`, the `OPENAI_API_KEY` Worker secret, and the private `FEEDBACK_ARCHIVE` binding are required for both entry points. Saved drafts and reviews remain available without this configuration. Each attempt records the model ID, prompt version, schema version, provider response/request IDs when available, timing, and a small safe failure code. A usable draft blocks regeneration, including after a reject. Concurrent posts share one live claim; expired claims are shown as retryable and can never publish a late draft.
 
 Reviews are append-only. **Accept** approves the original pre-review snapshot (labelled **Accept original** after an edit exists), **Edit** validates and approves submitted content, and **Reject** records a decision with no approved feedback. Every decision keeps the actor, time, revision number, and per-criterion text/evidence changes. A stale save returns `409` with the newer revision and the reviewer's unsaved edits still visible; it never auto-applies them.
 
@@ -237,7 +237,7 @@ Configure an R2 lifecycle rule on the `ordinary-unusable/` prefix with a 30-day 
 
 ### Limits
 
-Source uploads remain capped at 64 KiB and suites at 100 tests. Feedback generation also requires the aggregate projection to be at most 512 KiB and the final serialized provider request to be at most 640 KiB. An oversized submission makes no provider call and records an `oversize` failure on its target. The parser refuses response bodies over 2 MiB as unusable, but the exact bytes are still archived.
+Source uploads remain capped at 64 KiB and suites at 100 tests. Feedback generation also requires the aggregate projection to be at most 512 KiB and the final serialized provider request to be at most 640 KiB. An oversized submission makes no provider call and records an `oversize` failure on its target. The parser refuses response bodies over 2 MiB as unusable. Exact response bytes are archived up to the 8 MiB capture ceiling; larger or interrupted streams record a failed capture without storing a partial object.
 
 ## Deployment
 

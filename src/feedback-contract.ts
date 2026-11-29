@@ -10,8 +10,6 @@ export const MAX_FINDING_CHARS = 2000;
 export const MAX_NEXT_STEP_CHARS = 1000;
 export const MAX_INSUFFICIENCY_CHARS = 1000;
 export const MAX_EVIDENCE_REFERENCES = 8;
-export const MAX_CRITERION_ID_CHARS = 120;
-export const MAX_TEST_ID_CHARS = 120;
 export const MAX_SNAPSHOT_BYTES = 256 * 1024;
 
 function nonBlankText(max: number) {
@@ -36,7 +34,7 @@ const sourceReferenceSchema = z
 const testReferenceSchema = z
   .object({
     kind: z.literal('test'),
-    testId: z.string().min(1).max(MAX_TEST_ID_CHARS),
+    testId: z.string().min(1),
     aspect: z.enum(['expectation', 'outcome']),
   })
   .strict();
@@ -48,7 +46,7 @@ export const evidenceReferenceSchema = z.discriminatedUnion('kind', [
 
 export const criterionFeedbackSchema = z
   .object({
-    criterionId: z.string().min(1).max(MAX_CRITERION_ID_CHARS),
+    criterionId: z.string().min(1),
     finding: nonBlankText(MAX_FINDING_CHARS),
     nextStep: nonBlankText(MAX_NEXT_STEP_CHARS),
     evidence: z.array(evidenceReferenceSchema).max(MAX_EVIDENCE_REFERENCES),
@@ -220,7 +218,7 @@ export const FEEDBACK_JSON_SCHEMA = {
         additionalProperties: false,
         required: ['criterionId', 'finding', 'nextStep', 'evidence', 'insufficiency'],
         properties: {
-          criterionId: { type: 'string', minLength: 1, maxLength: MAX_CRITERION_ID_CHARS },
+           criterionId: { type: 'string', minLength: 1 },
           finding: { type: 'string', minLength: 1, maxLength: MAX_FINDING_CHARS },
           nextStep: { type: 'string', minLength: 1, maxLength: MAX_NEXT_STEP_CHARS },
           insufficiency: {
@@ -239,7 +237,7 @@ export const FEEDBACK_JSON_SCHEMA = {
                   additionalProperties: false,
                   required: ['kind', 'startLine', 'endLine'],
                   properties: {
-                    kind: { const: 'source' },
+                     kind: { type: 'string', enum: ['source'] },
                     startLine: { type: 'integer', minimum: 1 },
                     endLine: { type: 'integer', minimum: 1 },
                   },
@@ -249,9 +247,9 @@ export const FEEDBACK_JSON_SCHEMA = {
                   additionalProperties: false,
                   required: ['kind', 'testId', 'aspect'],
                   properties: {
-                    kind: { const: 'test' },
-                    testId: { type: 'string', minLength: 1, maxLength: MAX_TEST_ID_CHARS },
-                    aspect: { enum: ['expectation', 'outcome'] },
+                     kind: { type: 'string', enum: ['test'] },
+                     testId: { type: 'string', minLength: 1 },
+                     aspect: { type: 'string', enum: ['expectation', 'outcome'] },
                   },
                 },
               ],

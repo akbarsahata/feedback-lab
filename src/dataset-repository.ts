@@ -1157,6 +1157,8 @@ export interface StudyFeedbackRecord extends StudyFeedbackIdentity {
     status: TestStatus;
     actualJson: string | null;
     stdout: string | null;
+    stdoutLossy: number;
+    outputTruncated: number;
     stderr: string;
     diagnostic: string | null;
   }[];
@@ -1196,7 +1198,8 @@ export async function getStudyFeedbackRecord(
   const { results: tests } = await db
     .prepare(
       `SELECT t.test_id, t.arguments_json, t.expected_return_json,
-              tr.status, tr.actual_json, tr.stdout, tr.stderr, tr.diagnostic
+              tr.status, tr.actual_json, tr.stdout, tr.stderr, tr.diagnostic,
+              tr.stdout_lossy AS stdoutLossy, tr.output_truncated AS outputTruncated
        FROM test_runs r
        JOIN tests t ON t.test_suite_version_id = r.test_suite_version_id
        JOIN test_results tr ON tr.run_id = r.id AND tr.test_id = t.test_id
@@ -1211,6 +1214,8 @@ export async function getStudyFeedbackRecord(
       status: TestStatus;
       actual_json: string | null;
       stdout: string | null;
+      stdoutLossy: number;
+      outputTruncated: number;
       stderr: string | null;
       diagnostic: string | null;
     }>();
@@ -1233,6 +1238,8 @@ export async function getStudyFeedbackRecord(
       status: test.status,
       actualJson: test.actual_json,
       stdout: test.stdout,
+      stdoutLossy: test.stdoutLossy,
+      outputTruncated: test.outputTruncated,
       stderr: test.stderr ?? '',
       diagnostic: test.diagnostic,
     })),

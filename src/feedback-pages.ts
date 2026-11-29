@@ -130,13 +130,27 @@ function projectionPanel(projection: FeedbackProjection): string {
 function testRow(test: FeedbackTestView): string {
   const outcome = test.outcome.available
     ? `<span class="tag ${test.outcome.status === 'pass' ? 'ok' : 'warn'}">${escapeHtml(test.outcome.status)}</span>
-       ${test.outcome.actualReturnJson === null ? '<span class="small muted">No return recorded</span>' : `<span class="small mono prewrap">${escapeHtml(test.outcome.actualReturnJson)}</span>`}`
+       ${test.outcome.actualReturnJson === null ? '<span class="small muted">No return recorded</span>' : `<span class="small mono prewrap">${escapeHtml(test.outcome.actualReturnJson)}</span>`}
+       ${testOutputDetails(test.outcome)}`
     : `<span class="tag bad">unavailable</span> <span class="small muted">${escapeHtml(test.outcome.status)}</span>`;
   return `<tr>
   <td><code>${escapeHtml(test.id)}</code></td>
   <td class="small mono prewrap">args ${escapeHtml(test.expectation.argumentsJson ?? '—')}<br>expected ${escapeHtml(test.expectation.expectedReturnJson ?? '—')}</td>
   <td>${outcome}</td>
 </tr>`;
+}
+
+function testOutputDetails(outcome: Extract<FeedbackTestView['outcome'], { available: true }>): string {
+  const { stdout, stderr, diagnostic, stdoutLossy, outputTruncated } = outcome;
+  return `<details class="end">
+    <summary>Recorded output and diagnostics</summary>
+    ${outputTruncated ? '<p class="small">Output was truncated; the recorded streams may be partial.</p>' : ''}
+    <h3>Standard output${stdoutLossy ? ' (lossy preview)' : ''}</h3>
+    <pre class="code">${escapeHtml(stdout ?? '(unavailable)')}</pre>
+    <h3>Standard error</h3>
+    <pre class="code">${escapeHtml(stderr)}</pre>
+    ${diagnostic === null ? '' : `<h3>Diagnostic</h3><pre class="code">${escapeHtml(diagnostic)}</pre>`}
+  </details>`;
 }
 
 function attemptPanel(view: FeedbackView, options: FeedbackPageOptions): string {
@@ -159,7 +173,7 @@ function attemptPanel(view: FeedbackView, options: FeedbackPageOptions): string 
       <button class="primary" type="submit">${failed === undefined ? 'Generate feedback' : 'Retry generation'}</button>
     </form>`;
   } else {
-    action = '<div class="alert alert-warn" role="status"><strong>Generation is unavailable.</strong> This deployment has no feedback model configured. Saved drafts remain reviewable.</div>';
+    action = '<div class="alert alert-warn" role="status"><strong>Generation is unavailable.</strong> This deployment requires a feedback model, API key, and private archive. Saved drafts remain reviewable.</div>';
   }
 
   return `<section class="panel end">

@@ -53,6 +53,7 @@ export const FEEDBACK_COMMIT_RESERVE_MS = 10_000;
 export type FeedbackFailureCode =
   | ProviderFailureCode
   | 'model_unconfigured'
+  | 'archive_unconfigured'
   | 'archive_failed'
   | 'oversize'
   | 'criteria_mismatch'
@@ -66,6 +67,7 @@ export type FeedbackFailureCode =
 /** Safe copy for researchers. Provider body fragments never reach this map. */
 export const FEEDBACK_FAILURE_MESSAGES: Record<FeedbackFailureCode, string> = {
   model_unconfigured: 'Feedback generation is not configured for this deployment.',
+  archive_unconfigured: 'The feedback archive is not configured, so the model was not called.',
   provider_error: 'The model provider could not complete the request.',
   provider_timeout: 'The model did not respond before the deadline.',
   provider_incomplete: 'The model response was incomplete.',
@@ -112,6 +114,12 @@ export function feedbackDepsFromEnv(env: Env): FeedbackDeps {
     transport: (request) => fetch(request),
     now: () => new Date(),
   };
+}
+
+export function feedbackGenerationAvailable(
+  deps: FeedbackDeps,
+): deps is FeedbackDeps & { model: string; apiKey: string; archive: R2Bucket } {
+  return deps.model !== null && deps.apiKey !== null && deps.archive !== null;
 }
 
 export interface FeedbackView {
@@ -173,10 +181,9 @@ export async function generateFeedback(
   const nowIso = started.toISOString();
   const targetRow = await findOrCreateTarget(deps.db, identity, nowIso);
   const model = deps.model;
-  const apiKey = deps.apiKey;
   const leaseMs = deps.leaseMs ?? FEEDBACK_LEASE_MS;
 
-  const claim = await claimAttempt(
+  const attemptId = await claimAttempt(
     deps.db,
     targetRow.id,
     actorId,
@@ -188,19 +195,20 @@ export async function generateFeedback(
     },
     nowIso,
   );
-  if (claim.kind !== 'claimed') return;
-
-  const attemptId = claim.attemptId;
+  if (attemptId === null) return;
   if (projection === null) {
     await finishAttemptFailure(deps.db, attemptId, 'oversize', deps.now().toISOString());
     return;
   }
-  if (model === null || apiKey === null) {
-    await finishAttemptFailure(deps.db, attemptId, 'model_unconfigured', deps.now().toISOString());
+  if (!feedbackGenerationAvailable(deps)) {
+    const code = deps.model === null || deps.apiKey === null
+      ? 'model_unconfigured'
+      : 'archive_unconfigured';
+    await finishAttemptFailure(deps.db, attemptId, code, deps.now().toISOString());
     return;
   }
 
-  const body = buildFeedbackRequestBody(model, projection);
+  const body = buildFeedbackRequestBody(deps.model, projection);
   if (body.bytes.byteLength > FEEDBACK_MAX_REQUEST_BYTES) {
     await finishAttemptFailure(deps.db, attemptId, 'oversize', deps.now().toISOString());
     return;
@@ -208,7 +216,7 @@ export async function generateFeedback(
 
   if (projection.provenance.kind === 'study') {
     const revisionId = projection.provenance.datasetRevisionId;
-    if (revisionId === null || deps.archive === null) {
+    if (revisionId === null) {
       await markRequestArchiveFailed(deps.db, attemptId);
       await finishAttemptFailure(deps.db, attemptId, 'archive_failed', deps.now().toISOString());
       return;
@@ -240,7 +248,7 @@ export async function generateFeedback(
     return;
   }
 
-  const request = buildProviderRequest(body.bytes, apiKey, providerDeadlineMs);
+  const request = buildProviderRequest(body.bytes, deps.apiKey, providerDeadlineMs);
   const outcome = await callFeedbackProvider(deps.transport, request);
 
   if (!outcome.ok) {

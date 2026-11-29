@@ -414,10 +414,25 @@ describe('feedback UI and generation entry points', () => {
       datasetSubmissionId: submissionId,
       use: 'pilot',
     };
+    const canary = {
+      stdout: '<stdout-preview>',
+      stderr: '<stderr-preview>',
+      diagnostic: '<diagnostic-preview>',
+    };
+    await env.DB.prepare(`UPDATE test_results
+      SET stdout = ?, stderr = ?, diagnostic = ?, stdout_lossy = 1, output_truncated = 1
+      WHERE run_id = (SELECT frozen_run_id FROM dataset_submissions WHERE id = ?)`)
+      .bind(canary.stdout, canary.stderr, canary.diagnostic, submissionId).run();
     const projection = await resolveFeedbackProjection(env.DB, target);
     const feedback = validFeedback(projection);
     const deps = feedbackDeps({
-      transport: async () => completedEnvelope(feedback),
+      transport: async (request) => {
+        const body = await request.json<{ input: string }>();
+        expect(JSON.parse(body.input).tests[0].outcome).toMatchObject({
+          ...canary, stdoutLossy: true, outputTruncated: true,
+        });
+        return completedEnvelope(feedback);
+      },
     });
     const basePath = `/datasets/${dataset.revisionId}/study/feedback/${submissionId}`;
 
@@ -443,6 +458,12 @@ describe('feedback UI and generation entry points', () => {
     const html = await page!.text();
     expect(html).toContain(`${basePath}/review?use=pilot`);
     expect(html).toContain('Finding for inclusive-bounds.');
+    expect(html).toContain('lossy preview');
+    expect(html).toContain('Output was truncated');
+    for (const value of Object.values(canary)) {
+      expect(html).toContain(value.replace('<', '&lt;').replace('>', '&gt;'));
+      expect(html).not.toContain(value);
+    }
   });
 
   it('shows an oversize attempt page with a retry action', async () => {
@@ -574,5 +595,37 @@ describe('feedback UI and generation entry points', () => {
     expect(directPost.status).toBe(303);
     const view = await readFeedback(feedbackDeps(), fixture.target);
     expect(view.state.attempts).toHaveLength(1);
+  });
+
+  it('disables ordinary generation when only the archive binding is missing', async () => {
+    const researcher = await signIn(await seedUser());
+    const { runId } = await completeRun(
+      await createFunctionVersion(researcher.user.id),
+      researcher.user.id,
+    );
+    const path = FEEDBACK_PATH(runId);
+    let calls = 0;
+    const deps = feedbackDeps({
+      archive: null,
+      transport: async () => {
+        calls += 1;
+        return new Response('Unusable output');
+      },
+    });
+    const page = await handleFeedbackHtml(requestFor(path, researcher), env, path, deps);
+    const html = await page!.text();
+    expect(html).toContain('Generation is unavailable');
+    expect(html).not.toContain('Generate feedback');
+
+    const response = await handleFeedbackHtml(requestFor(
+      path, researcher, 'POST',
+      new URLSearchParams({ _csrf: researcher.csrfToken }).toString(),
+    ), env, path, deps);
+    expect(response?.status).toBe(303);
+    expect(calls).toBe(0);
+    const { state } = await readFeedback(deps, { kind: 'ordinary', runId });
+    expect(state.attempts[0]).toMatchObject({
+      status: 'failed', failureCode: 'archive_unconfigured',
+    });
   });
 });

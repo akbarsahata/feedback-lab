@@ -3,6 +3,10 @@ import { describe, expect, it } from 'vitest';
 import { validateConfig } from '../src/config';
 import { reviseAssignment } from '../src/repository';
 import {
+  FEEDBACK_MAX_CAPTURE_BYTES,
+  FEEDBACK_MAX_RESPONSE_BYTES,
+} from '../src/feedback-openai';
+import {
   generateFeedback,
   readFeedback,
   type FeedbackDeps,
@@ -41,10 +45,10 @@ async function partialOutageRun(userId: string) {
   await recordTestResult(env.DB, seeded.runId, 'list-argument', {
     status: 'pass',
     actualJson: '{"kind":"int","value":"4"}',
-    stdout: '',
+    stdout: 'lossy preview',
     stderr: '',
-    stdoutLossy: false,
-    outputTruncated: false,
+    stdoutLossy: true,
+    outputTruncated: true,
     diagnostic: null,
     executionMs: 5,
     startupMs: 10,
@@ -112,7 +116,7 @@ describe('ordinary feedback generation', () => {
     expect(view.state.attempts[0]).toMatchObject({
       status: 'succeeded',
       modelId: 'test-model',
-      promptVersion: 'direct-feedback/v1',
+      promptVersion: 'direct-feedback/v2',
       providerResponseId: 'resp_test',
       providerRequestId: 'req_test',
       requestArchiveStatus: 'not_required',
@@ -159,9 +163,14 @@ describe('ordinary feedback generation', () => {
     const projection = await resolveFeedbackProjection(env.DB, target(runId));
 
     expect(projection.tests.map((test) => test.outcome)).toEqual([
-      expect.objectContaining({ available: true, status: 'pass' }),
+      expect.objectContaining({
+        available: true, status: 'pass', stdoutLossy: true, outputTruncated: true,
+      }),
       expect.objectContaining({ available: false, status: 'infrastructure_failure' }),
     ]);
+    expect(projection.modelInput.tests[0]?.outcome).toMatchObject({
+      stdout: 'lossy preview', stdoutLossy: true, outputTruncated: true,
+    });
     expect(projection.modelInput.tests[1]).toMatchObject({
       id: 'empty-list',
       expectation: { argumentsJson: '[[]]', expectedReturnJson: 'null' },
@@ -245,6 +254,130 @@ describe('ordinary feedback generation', () => {
     expect(view.state.draft?.preReview).toEqual(feedback);
     expect(view.state.attempts.filter((attempt) => attempt.status === 'succeeded')).toHaveLength(1);
   });
+
+  it('returns without a second provider call when the winning claim fails during the losing insert', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    let signalStarted!: () => void;
+    let finishWinner!: (response: Response) => void;
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    const finish = new Promise<Response>((resolve) => { finishWinner = resolve; });
+    const provider = captureTransport(() => {
+      signalStarted();
+      return finish;
+    });
+    const deps = feedbackDeps({ transport: provider.transport });
+    const winner = generateFeedback(deps, target(runId), user.id);
+    await started;
+
+    // Run the real guarded INSERT, then finish the winner before returning its
+    // result. A follow-up query for a draft or generating attempt finds neither.
+    const db = {
+      prepare(sql: string) {
+        const statement = env.DB.prepare(sql);
+        if (!sql.startsWith('INSERT INTO feedback_attempts')) return statement;
+        return {
+          bind(...args: unknown[]) {
+            return {
+              async run() {
+                const result = await statement.bind(...args).run();
+                finishWinner(new Response(null, { status: 503 }));
+                await winner;
+                return result;
+              },
+            };
+          },
+        };
+      },
+    } as D1Database;
+    await generateFeedback({ ...deps, db }, target(runId), user.id);
+
+    expect(provider.requests).toHaveLength(1);
+    const { state } = await readFeedback(deps, target(runId));
+    expect(state.draft).toBeNull();
+    expect(state.attempts).toMatchObject([{ status: 'failed', failureCode: 'provider_error' }]);
+  });
+
+  it('keeps a valid saved criterion and test ID beyond 120 characters', async () => {
+    const user = await seedUser();
+    const version = await createFunctionVersion(user.id);
+    const criterionId = 'criterion-' + 'a'.repeat(121);
+    const testId = 'test-' + 'b'.repeat(121);
+    const config = validateConfig(assignmentConfig({
+      criteria: [{ id: criterionId, description: 'Order', expectedBehavior: 'Check order.' }],
+      tests: [{ id: testId, arguments: '[[4]]', expectedReturn: '4' }],
+    }));
+    if (!config.ok) throw new Error(JSON.stringify(config.errors));
+    const revised = await reviseAssignment(
+      env.DB, version.assignmentId, version.id, config.config, user.id, FEEDBACK_NOW,
+    );
+    const { runId } = await completeRun(revised.version, user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection, () => ({
+      evidence: [{ kind: 'test', testId, aspect: 'outcome' }],
+    }));
+    const deps = feedbackDeps({ transport: async () => completedEnvelope(feedback) });
+    await generateFeedback(deps, target(runId), user.id);
+    expect((await readFeedback(deps, target(runId))).state.draft?.preReview).toEqual(feedback);
+  });
+
+  it('archives exact streamed bytes just above the parser limit', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const bytes = new Uint8Array(FEEDBACK_MAX_RESPONSE_BYTES + 1);
+    bytes.set([0xff, 0, 0xfe]);
+    bytes[bytes.length - 1] = 0xfb;
+    const deps = feedbackDeps({
+      transport: async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes.subarray(0, FEEDBACK_MAX_RESPONSE_BYTES));
+          controller.enqueue(bytes.subarray(FEEDBACK_MAX_RESPONSE_BYTES));
+          controller.close();
+        },
+      })),
+    });
+    await generateFeedback(deps, target(runId), user.id);
+    const { state } = await readFeedback(deps, target(runId));
+    const attempt = state.attempts[0]!;
+    expect(state.draft).toBeNull();
+    expect(attempt).toMatchObject({
+      status: 'failed', failureCode: 'invalid_response', responseArchiveStatus: 'stored',
+    });
+    const stored = await env.FEEDBACK_ARCHIVE.get(`ordinary-unusable/${attempt.id}/response.body`);
+    expect(await stored?.arrayBuffer()).toEqual(bytes.buffer);
+  });
+
+  it.each(['oversize', 'interrupted'] as const)(
+    'records failed capture without a partial object for an %s response stream',
+    async (failure) => {
+      const user = await seedUser();
+      const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+      let cancelled = false;
+      let pulls = 0;
+      const deps = feedbackDeps({
+        transport: async () => new Response(new ReadableStream({
+          pull(controller) {
+            if (pulls++ === 0) {
+              controller.enqueue(new Uint8Array(failure === 'oversize' ? FEEDBACK_MAX_CAPTURE_BYTES : 1));
+            } else if (failure === 'oversize') {
+              controller.enqueue(new Uint8Array(1));
+            } else {
+              controller.error(new Error('Stream interrupted'));
+            }
+          },
+          cancel() { cancelled = true; },
+        })),
+      });
+      await generateFeedback(deps, target(runId), user.id);
+      const { state } = await readFeedback(deps, target(runId));
+      expect(state.attempts[0]).toMatchObject({
+        status: 'failed', failureCode: 'invalid_response', responseArchiveStatus: 'failed',
+      });
+      expect(state.draft).toBeNull();
+      expect((await env.FEEDBACK_ARCHIVE.list()).objects).toHaveLength(0);
+      expect(cancelled).toBe(failure === 'oversize');
+    },
+  );
 
   it('cannot publish a late response after the lease expires', async () => {
     const user = await seedUser();
