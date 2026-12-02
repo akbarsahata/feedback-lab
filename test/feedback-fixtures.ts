@@ -12,7 +12,10 @@ import { parseDatasetPackage } from '../src/dataset-package';
 import type { CriterionFeedback, FeedbackDocument } from '../src/feedback-contract';
 import type { FeedbackProjection } from '../src/feedback-evidence';
 import type { FeedbackDeps } from '../src/feedback';
-import { resolveFeedbackProvider } from '../src/feedback-provider';
+import {
+  resolveFeedbackProfile,
+  type FeedbackProvider,
+} from '../src/feedback-provider';
 import { createAssignment, type AssignmentVersionDetail } from '../src/repository';
 import { createSubmissionRun } from '../src/runs';
 import { sha256Hex } from '../src/upload';
@@ -111,11 +114,17 @@ export function captureTransport(
   };
 }
 
-export function completedEnvelope(output: unknown): Response {
+export function completedEnvelope(
+  output: unknown,
+  options: { id?: string; model?: string; requestId?: string | null } = {},
+): Response {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  const requestId = options.requestId === undefined ? 'req_test' : options.requestId;
+  if (requestId !== null) headers['x-request-id'] = requestId;
   return new Response(
     JSON.stringify({
-      id: 'resp_test',
-      model: 'test-model',
+      id: options.id ?? 'resp_test',
+      model: options.model ?? 'test-model',
       status: 'completed',
       output: [
         {
@@ -125,10 +134,7 @@ export function completedEnvelope(output: unknown): Response {
         },
       ],
     }),
-    {
-      status: 200,
-      headers: { 'content-type': 'application/json', 'x-request-id': 'req_test' },
-    },
+    { status: 200, headers },
   );
 }
 
@@ -157,13 +163,22 @@ export function validFeedback(
   };
 }
 
+export function providerFor(
+  id: 'openai' | 'deepseek',
+  reasoningEffort?: string,
+  apiKey: string | null = `${id}-key`,
+): FeedbackProvider {
+  const profile = resolveFeedbackProfile(id, reasoningEffort);
+  if (profile === null) throw new Error(`Unsupported test provider ${id}`);
+  return { ...profile, apiKey };
+}
+
 export function feedbackDeps(overrides: Partial<FeedbackDeps> = {}): FeedbackDeps {
   return {
     db: env.DB,
     archive: env.FEEDBACK_ARCHIVE,
-    provider: resolveFeedbackProvider('openai', undefined),
+    provider: providerFor('openai'),
     model: 'test-model',
-    apiKey: 'test-key',
     transport: () => Promise.reject(new Error('Unexpected provider call')),
     now: () => new Date(FEEDBACK_NOW),
     ...overrides,

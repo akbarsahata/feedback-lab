@@ -3,15 +3,11 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig(async () => {
   const migrations = await readD1Migrations('./migrations');
-  const legacyMigrations = migrations.filter(
-    (migration) => migration.name.startsWith('0001_') || migration.name.startsWith('0002_'),
-  );
-  const preFeedbackMigrations = migrations.filter(
-    (migration) => migration.name < '0006_',
-  );
-  const preProviderMigrations = migrations.filter(
-    (migration) => migration.name < '0007_',
-  );
+  const migrationsBefore = (cutoff: string) =>
+    migrations.filter((migration) => migration.name < cutoff);
+  const legacyMigrations = migrationsBefore('0003_');
+  const preFeedbackMigrations = migrationsBefore('0006_');
+  const preProviderMigrations = migrationsBefore('0007_');
 
   return {
     plugins: [

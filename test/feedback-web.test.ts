@@ -8,7 +8,6 @@ import {
 } from '../src/feedback';
 import type { FeedbackDocument } from '../src/feedback-contract';
 import { resolveFeedbackProjection, type FeedbackTarget } from '../src/feedback-evidence';
-import { resolveFeedbackProvider } from '../src/feedback-provider';
 import { handleFeedbackHtml } from '../src/feedback-web';
 import {
   apiFetch,
@@ -24,6 +23,7 @@ import {
   createScriptVersion,
   feedbackDeps,
   frozenDataset,
+  providerFor,
   queuedRun,
   validFeedback,
 } from './feedback-fixtures';
@@ -414,9 +414,8 @@ describe('feedback UI and generation entry points', () => {
     const projection = await resolveFeedbackProjection(env.DB, target);
     const feedback = validFeedback(projection);
     const deps: FeedbackDeps = feedbackDeps({
-      provider: resolveFeedbackProvider('deepseek', 'high'),
+      provider: providerFor('deepseek', 'high', 'deepseek-key'),
       model: 'deepseek-flash',
-      apiKey: 'deepseek-key',
       transport: async () => completedEnvelope(feedback),
     });
     await generateFeedback(deps, target, researcher.user.id);
@@ -432,6 +431,23 @@ describe('feedback UI and generation entry points', () => {
     expect(html).toContain('deepseek');
     expect(html).toContain('deepseek-flash');
     expect(html).toContain('reasoning high');
+  });
+
+  it('keeps a saved draft reviewable when generation is unavailable', async () => {
+    const researcher = await signIn(await seedUser());
+    const fixture = await draftFixture(researcher);
+
+    const page = await handleFeedbackHtml(
+      requestFor(FEEDBACK_PATH(fixture.runId), researcher),
+      env,
+      FEEDBACK_PATH(fixture.runId),
+      feedbackDeps({ provider: null }),
+    );
+    const html = await page!.text();
+    expect(html).toContain('Feedback draft');
+    expect(html).toContain(fixture.feedback.criteria[0]!.finding);
+    expect(html).not.toContain('Generate feedback');
+    expect(html).not.toContain('Retry generation');
   });
 
   it('keeps use on study generation redirects and review form actions', async () => {

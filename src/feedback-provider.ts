@@ -24,7 +24,7 @@ Do not invent tests, criteria, files, line numbers, or behaviour that the eviden
 export type FeedbackProviderId = 'openai' | 'deepseek';
 export type FeedbackReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'max';
 
-export interface FeedbackProvider {
+export interface FeedbackProviderProfile {
   id: FeedbackProviderId;
   endpoint: string;
   /** OpenAI's `store` field; DeepSeek documents it as unsupported. */
@@ -33,6 +33,18 @@ export interface FeedbackProvider {
   sendStrict: boolean;
   /** The resolved effort to send, or null to omit the `reasoning` field. */
   reasoningEffort: FeedbackReasoningEffort | null;
+  /** False when the requested reasoning effort is not supported. */
+  valid: boolean;
+}
+
+export interface FeedbackProvider extends FeedbackProviderProfile {
+  /** The secret read from this profile's own environment variable. */
+  apiKey: string | null;
+}
+
+export interface ConfiguredFeedbackProvider extends FeedbackProvider {
+  valid: true;
+  apiKey: string;
 }
 
 interface ProviderDefinition {
@@ -64,39 +76,45 @@ const PROVIDERS: Record<FeedbackProviderId, ProviderDefinition> = {
 };
 
 /**
- * Resolves the configured profile and its reasoning effort. Returns null for an
- * unknown provider or an effort the profile does not support, so generation
- * stays unavailable instead of sending a request the provider will reject.
+ * Resolves a recognised profile and its reasoning effort. An invalid effort
+ * keeps the recognised profile but marks it unusable, so a failed attempt still
+ * records which provider the operator selected. Returns null only when the
+ * provider name itself is unrecognised (or explicitly blank).
  */
-export function resolveFeedbackProvider(
+export function resolveFeedbackProfile(
   providerId: string | undefined,
   reasoningEffort: string | undefined,
-): FeedbackProvider | null {
-  const id = providerId?.trim().toLowerCase() || 'openai';
-  if (id !== 'openai' && id !== 'deepseek') return null;
-  const definition = PROVIDERS[id];
-  const requested = reasoningEffort?.trim().toLowerCase();
-  const resolved = requested === undefined || requested === ''
+): FeedbackProviderProfile | null {
+  const id = providerId === undefined ? 'openai' : providerId.trim().toLowerCase();
+  if (!Object.hasOwn(PROVIDERS, id)) return null;
+  const providerIdValue = id as FeedbackProviderId;
+  const definition = PROVIDERS[providerIdValue];
+  const requested = reasoningEffort === undefined
+    ? undefined
+    : reasoningEffort.trim().toLowerCase();
+  const resolved = requested === undefined
     ? definition.defaultReasoningEffort
     : requested;
-  if (
-    resolved !== null
-    && !definition.allowedReasoningEfforts.includes(resolved as FeedbackReasoningEffort)
-  ) {
-    return null;
-  }
+  const valid = resolved === null
+    || definition.allowedReasoningEfforts.includes(resolved as FeedbackReasoningEffort);
   return {
-    id,
+    id: providerIdValue,
     endpoint: definition.endpoint,
     sendStore: definition.sendStore,
     sendStrict: definition.sendStrict,
-    reasoningEffort: resolved as FeedbackReasoningEffort | null,
+    reasoningEffort: valid ? (resolved as FeedbackReasoningEffort | null) : null,
+    valid,
   };
 }
 
-/** Reads only the selected profile's secret; keys never cross providers. */
-export function feedbackProviderApiKey(provider: FeedbackProvider, env: Env): string | null {
-  return env[PROVIDERS[provider.id].apiKeyEnv]?.trim() || null;
+/** Resolves the profile and only that profile's secret; keys never cross providers. */
+export function resolveFeedbackProvider(env: Env): FeedbackProvider | null {
+  const profile = resolveFeedbackProfile(env.FEEDBACK_PROVIDER, env.FEEDBACK_REASONING_EFFORT);
+  if (profile === null) return null;
+  return {
+    ...profile,
+    apiKey: env[PROVIDERS[profile.id].apiKeyEnv]?.trim() || null,
+  };
 }
 
 export interface FeedbackRequestBody {
@@ -114,22 +132,22 @@ export function buildFeedbackRequestBody(
   model: string,
   projection: FeedbackProjection,
 ): FeedbackRequestBody {
-  const body: Record<string, unknown> = {
-    model,
-    stream: false,
-    instructions: FEEDBACK_INSTRUCTIONS,
-    input: projection.modelInputJson,
-    max_output_tokens: FEEDBACK_MAX_OUTPUT_TOKENS,
-    text: {
-      format: {
-        type: 'json_schema',
-        name: 'direct_feedback',
-        ...(provider.sendStrict ? { strict: true } : {}),
-        schema: FEEDBACK_JSON_SCHEMA,
-      },
+  const body: Record<string, unknown> = { model };
+  // Preserve the OpenAI body's original key order so archived request bytes do
+  // not change for deployments that do not opt into another profile.
+  if (provider.sendStore) body.store = false;
+  body.stream = false;
+  body.instructions = FEEDBACK_INSTRUCTIONS;
+  body.input = projection.modelInputJson;
+  body.max_output_tokens = FEEDBACK_MAX_OUTPUT_TOKENS;
+  body.text = {
+    format: {
+      type: 'json_schema',
+      name: 'direct_feedback',
+      ...(provider.sendStrict ? { strict: true } : {}),
+      schema: FEEDBACK_JSON_SCHEMA,
     },
   };
-  if (provider.sendStore) body.store = false;
   if (provider.reasoningEffort !== null) {
     body.reasoning = { effort: provider.reasoningEffort };
   }
@@ -138,15 +156,14 @@ export function buildFeedbackRequestBody(
 }
 
 export function buildProviderRequest(
-  provider: FeedbackProvider,
+  provider: ConfiguredFeedbackProvider,
   bodyBytes: Uint8Array,
-  apiKey: string,
   deadlineMs = FEEDBACK_PROVIDER_DEADLINE_MS,
 ): Request {
   return new Request(provider.endpoint, {
     method: 'POST',
     headers: {
-      authorization: `Bearer ${apiKey}`,
+      authorization: `Bearer ${provider.apiKey}`,
       'content-type': 'application/json',
     },
     body: bodyBytes,

@@ -17,6 +17,7 @@ import {
   feedbackDeps,
   frozenDataset,
   functionCase,
+  providerFor,
   validFeedback,
 } from './feedback-fixtures';
 import { seedUser } from './helpers';
@@ -76,6 +77,45 @@ describe('study feedback generation', () => {
     expect(text).not.toContain('corrected');
     expect(text).not.toContain('scoring');
     expect(text).not.toContain('caseKey');
+  });
+
+  it('archives the exact DeepSeek request before a pilot call', async () => {
+    const user = await seedUser();
+    const dataset = await frozenDataset(user.id);
+    const submissionId = functionCase(dataset.pilot, 'dev-fn-clean').submissionIds[0]!;
+    const target = studyTarget(dataset.revisionId, submissionId);
+    const projection = await resolveFeedbackProjection(env.DB, target);
+    const feedback = validFeedback(projection);
+    const provider = captureTransport(() => completedEnvelope(feedback, {
+      model: 'DeepSeek-V4.1-Flash-1017',
+      requestId: null,
+    }));
+    const deps = feedbackDeps({
+      provider: providerFor('deepseek', undefined, 'deepseek-key'),
+      model: 'deepseek-flash',
+      transport: provider.transport,
+    });
+
+    await generateFeedback(deps, target, user.id);
+
+    const view = await readFeedback(deps, target);
+    const attempt = view.state.attempts[0]!;
+    expect(attempt).toMatchObject({
+      status: 'succeeded',
+      providerId: 'deepseek',
+      providerEndpoint: 'https://api.deepseek.com/responses',
+      requestArchiveStatus: 'stored',
+    });
+    expect(view.state.draft?.preReview).toEqual(feedback);
+    const key = `study/${dataset.revisionId}/${attempt.id}/request.json`;
+    expect(await archivedBytes(key)).toEqual(provider.requests[0]!.body);
+
+    const body = JSON.parse(provider.requests[0]!.text) as {
+      reasoning?: { effort: string };
+      store?: boolean;
+    };
+    expect(body.reasoning).toEqual({ effort: 'none' });
+    expect(body.store).toBeUndefined();
   });
 
   it('never calls the model when the study request cannot be archived', async () => {    const user = await seedUser();

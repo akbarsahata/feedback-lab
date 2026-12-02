@@ -24,10 +24,10 @@ import {
   buildFeedbackRequestBody,
   buildProviderRequest,
   callFeedbackProvider,
-  feedbackProviderApiKey,
   FEEDBACK_PROMPT_VERSION,
   FEEDBACK_PROVIDER_DEADLINE_MS,
   resolveFeedbackProvider,
+  type ConfiguredFeedbackProvider,
   type FeedbackProvider,
   type ProviderFailureCode,
 } from './feedback-provider';
@@ -104,7 +104,6 @@ export interface FeedbackDeps {
   archive: R2Bucket | null;
   provider: FeedbackProvider | null;
   model: string | null;
-  apiKey: string | null;
   transport: (request: Request) => Promise<Response>;
   now: () => Date;
   leaseMs?: number;
@@ -112,33 +111,40 @@ export interface FeedbackDeps {
 }
 
 export function feedbackDepsFromEnv(env: Env): FeedbackDeps {
-  const provider = resolveFeedbackProvider(
-    env.FEEDBACK_PROVIDER,
-    env.FEEDBACK_REASONING_EFFORT,
-  );
   return {
     db: env.DB,
     archive: env.FEEDBACK_ARCHIVE ?? null,
-    provider,
+    provider: resolveFeedbackProvider(env),
     model: env.FEEDBACK_MODEL?.trim() || null,
-    apiKey: provider === null ? null : feedbackProviderApiKey(provider, env),
     transport: (request) => fetch(request),
     now: () => new Date(),
   };
 }
 
+type FeedbackUnavailableCode =
+  | 'model_unconfigured'
+  | 'provider_unconfigured'
+  | 'archive_unconfigured';
+
+/**
+ * The single source of truth for whether generation can run, and why not.
+ * A missing key keeps the historical `model_unconfigured` code.
+ */
+function feedbackUnavailableCode(deps: FeedbackDeps): FeedbackUnavailableCode | null {
+  if (deps.provider === null || !deps.provider.valid) return 'provider_unconfigured';
+  if (deps.model === null || deps.provider.apiKey === null) return 'model_unconfigured';
+  if (deps.archive === null) return 'archive_unconfigured';
+  return null;
+}
+
 export function feedbackGenerationAvailable(
   deps: FeedbackDeps,
 ): deps is FeedbackDeps & {
-  provider: FeedbackProvider;
+  provider: ConfiguredFeedbackProvider;
   model: string;
-  apiKey: string;
   archive: R2Bucket;
 } {
-  return deps.provider !== null
-    && deps.model !== null
-    && deps.apiKey !== null
-    && deps.archive !== null;
+  return feedbackUnavailableCode(deps) === null;
 }
 
 export interface FeedbackView {
@@ -208,11 +214,13 @@ export async function generateFeedback(
     actorId,
     {
       modelId: model ?? 'unconfigured',
-      providerId: deps.provider?.id ?? 'unconfigured',
-      providerEndpoint: deps.provider?.endpoint ?? 'unconfigured',
+      provider: {
+        providerId: deps.provider?.id ?? 'unconfigured',
+        providerEndpoint: deps.provider?.endpoint ?? 'unconfigured',
+        reasoningEffort: deps.provider?.reasoningEffort ?? null,
+      },
       promptVersion: FEEDBACK_PROMPT_VERSION,
       schemaVersion: FEEDBACK_SCHEMA_VERSION,
-      reasoningEffort: deps.provider?.reasoningEffort ?? null,
       leaseExpiresAt: new Date(started.getTime() + leaseMs).toISOString(),
     },
     nowIso,
@@ -223,13 +231,7 @@ export async function generateFeedback(
     return;
   }
   if (!feedbackGenerationAvailable(deps)) {
-    const code = deps.provider === null
-      ? 'provider_unconfigured'
-      : deps.model === null
-        ? 'model_unconfigured'
-        : deps.apiKey === null
-          ? 'provider_unconfigured'
-          : 'archive_unconfigured';
+    const code = feedbackUnavailableCode(deps) ?? 'provider_unconfigured';
     await finishAttemptFailure(deps.db, attemptId, code, deps.now().toISOString());
     return;
   }
@@ -274,12 +276,7 @@ export async function generateFeedback(
     return;
   }
 
-  const request = buildProviderRequest(
-    deps.provider,
-    body.bytes,
-    deps.apiKey,
-    providerDeadlineMs,
-  );
+  const request = buildProviderRequest(deps.provider, body.bytes, providerDeadlineMs);
   const outcome = await callFeedbackProvider(deps.transport, request);
 
   if (!outcome.ok) {

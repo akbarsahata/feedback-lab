@@ -7,6 +7,13 @@ import {
 
 export type StoredFeedbackDocument = FeedbackDocument;
 
+/** The provider, endpoint, and reasoning setting that produced an attempt. */
+export interface FeedbackProvenance {
+  providerId: string;
+  providerEndpoint: string;
+  reasoningEffort: string | null;
+}
+
 export interface TargetDbRow {
   id: string;
   target_key: string;
@@ -65,7 +72,7 @@ interface ReviewDbRow {
   effective_json: string | null;
 }
 
-export interface FeedbackAttemptView {
+export interface FeedbackAttemptView extends FeedbackProvenance {
   id: string;
   /** An elapsed lease is presented as a failed, retryable attempt. */
   status: 'generating' | 'failed' | 'succeeded';
@@ -73,11 +80,8 @@ export interface FeedbackAttemptView {
   createdAt: string;
   finishedAt: string | null;
   modelId: string;
-  providerId: string;
-  providerEndpoint: string;
   promptVersion: string;
   schemaVersion: string;
-  reasoningEffort: string | null;
   providerModel: string | null;
   providerResponseId: string | null;
   providerRequestId: string | null;
@@ -195,11 +199,9 @@ export async function claimAttempt(
   actorId: string,
   configuration: {
     modelId: string;
-    providerId: string;
-    providerEndpoint: string;
+    provider: FeedbackProvenance;
     promptVersion: string;
     schemaVersion: string;
-    reasoningEffort: string | null;
     leaseExpiresAt: string;
   },
   now: string,
@@ -227,11 +229,11 @@ export async function claimAttempt(
       now,
       configuration.leaseExpiresAt,
       configuration.modelId,
-      configuration.providerId,
-      configuration.providerEndpoint,
+      configuration.provider.providerId,
+      configuration.provider.providerEndpoint,
       configuration.promptVersion,
       configuration.schemaVersion,
-      configuration.reasoningEffort,
+      configuration.provider.reasoningEffort,
       targetId,
       targetId,
     )
