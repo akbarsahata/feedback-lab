@@ -7,7 +7,10 @@ export default defineConfig(async () => {
     (migration) => migration.name.startsWith('0001_') || migration.name.startsWith('0002_'),
   );
   const preFeedbackMigrations = migrations.filter(
-    (migration) => !migration.name.startsWith('0006_'),
+    (migration) => migration.name < '0006_',
+  );
+  const preProviderMigrations = migrations.filter(
+    (migration) => migration.name < '0007_',
   );
 
   return {
@@ -19,6 +22,7 @@ export default defineConfig(async () => {
             TEST_MIGRATIONS: migrations,
             LEGACY_TEST_MIGRATIONS: legacyMigrations,
             PRE_FEEDBACK_TEST_MIGRATIONS: preFeedbackMigrations,
+            PRE_PROVIDER_TEST_MIGRATIONS: preProviderMigrations,
           },
         },
       }),

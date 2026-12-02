@@ -223,7 +223,24 @@ The server resolves and pins the evidence for every feedback operation. The mode
 
 A reviewable draft contains exactly one row per rubric criterion, in rubric order. Each row has a finding, a next step, evidence references and/or an insufficiency note. Source citations are inclusive one-based line ranges; test citations name a supplied test ID and the aspect `expectation` or `outcome`. A known-unavailable outcome cannot be cited as observed support. Unknown test locators are rendered plainly rather than linked or marked verified (deeper reference verification belongs to #6).
 
-Generation uses the OpenAI Responses API with `store: false`, strict JSON Schema Structured Outputs, no tools, a provider deadline of at most 45 seconds, and no automatic retry or truncation. `FEEDBACK_MODEL`, the `OPENAI_API_KEY` Worker secret, and the private `FEEDBACK_ARCHIVE` binding are required for both entry points. Saved drafts and reviews remain available without this configuration. Each attempt records the model ID, prompt version, schema version, provider response/request IDs when available, timing, and a small safe failure code. A usable draft blocks regeneration, including after a reject. Concurrent posts share one live claim; expired claims are shown as retryable and can never publish a late draft.
+Generation uses the OpenAI Responses API shape. `FEEDBACK_PROVIDER` selects the profile: `openai` (the default) posts to `https://api.openai.com/v1/responses`, while `deepseek` posts to `https://api.deepseek.com/responses`. Both profiles send no tools, no automatic retry, and no input truncation, and both return JSON constrained to the same schema. The OpenAI profile keeps `store: false` and the strict schema flag; the DeepSeek profile omits those OpenAI-only fields. `FEEDBACK_MODEL`, the selected profile's Worker secret (`OPENAI_API_KEY` or `DEEPSEEK_API_KEY`), and the private `FEEDBACK_ARCHIVE` binding are required for both entry points. Saved drafts and reviews remain available without this configuration. Each attempt records the provider, endpoint, model ID, prompt version, schema version, reasoning effort, provider response/request IDs when available, timing, and a small safe failure code. A usable draft blocks regeneration, including after a reject. Concurrent posts share one live claim; expired claims are shown as retryable and can never publish a late draft.
+
+### Provider profiles
+
+`FEEDBACK_PROVIDER` is optional and defaults to `openai`. An unrecognised provider, or a reasoning effort the profile does not accept, makes generation unavailable with a `provider_unconfigured` attempt; it never falls back to another provider or key.
+
+| Profile | Endpoint | Secret | Reasoning default |
+| --- | --- | --- | --- |
+| `openai` | `https://api.openai.com/v1/responses` | `OPENAI_API_KEY` | omitted |
+| `deepseek` | `https://api.deepseek.com/responses` | `DEEPSEEK_API_KEY` | `none` |
+
+For the pilot, use the DeepSeek profile with `deepseek-flash`, which is DeepSeek-V4.1-Flash-1017:
+
+```sh
+npx wrangler secret put DEEPSEEK_API_KEY
+```
+
+Set `FEEDBACK_PROVIDER=deepseek` and `FEEDBACK_MODEL=deepseek-flash` in the Worker `vars`. `FEEDBACK_REASONING_EFFORT` is optional. DeepSeek accepts `none`, `low`, `high`, and `max`; OpenAI accepts `minimal`, `low`, `medium`, and `high`. DeepSeek enables thinking by default, so the profile forces `none` unless configured otherwise. Reasoning tokens count against the 6000-token output budget, and a truncated response is recorded as an incomplete attempt rather than published. DeepSeek is stateless and does not store responses; omitting `store` there is not a data-retention guarantee for any provider. DeepSeek does not document the OpenAI `strict` flag, so schema adherence is enforced by the app's Zod validation rather than by the provider flag. `deepseek-v4-pro` is also available by changing `FEEDBACK_MODEL`.
 
 Reviews are append-only. **Accept** approves the original pre-review snapshot (labelled **Accept original** after an edit exists), **Edit** validates and approves submitted content, and **Reject** records a decision with no approved feedback. Every decision keeps the actor, time, revision number, and per-criterion text/evidence changes. A stale save returns `409` with the newer revision and the reviewer's unsaved edits still visible; it never auto-applies them.
 
@@ -252,7 +269,7 @@ For an initial deployment, authenticate Wrangler and select the Cloudflare accou
 1. If the database does not already exist, run `npx wrangler d1 create feedback-lab`.
 2. Create the test-run queue once: `npx wrangler queues create feedback-lab-test-runs`.
 3. Create the private feedback archive once: `npx wrangler r2 bucket create feedback-lab-feedback-archive`. Keep public access, custom domains, and any app download route disabled. Add an R2 lifecycle rule scoped to `ordinary-unusable/` with a 30-day expiry; leave `study/` outside it.
-4. Add `FEEDBACK_MODEL` (a model that supports strict Structured Outputs) to the Worker `vars`, and provision the key directly: `npx wrangler secret put OPENAI_API_KEY`.
+4. Add `FEEDBACK_MODEL` (a model that supports the selected provider's structured output) and, optionally, `FEEDBACK_PROVIDER` (`openai` by default) and `FEEDBACK_REASONING_EFFORT` to the Worker `vars`. Provision the selected profile's key directly: `npx wrangler secret put OPENAI_API_KEY` or `npx wrangler secret put DEEPSEEK_API_KEY`.
 5. `npm run db:migrate:remote`.
 6. Provision two researchers and one member:
    ```sh
@@ -350,7 +367,7 @@ src/
   feedback-contract.ts    versioned feedback schema, limits, and assignment checks
   feedback-evidence.ts    target eligibility, pinned evidence, model-facing projection
   feedback-repository.ts  D1 targets, claims, drafts, and append-only reviews
-  feedback-openai.ts      Responses API adapter with an injectable transport
+  feedback-provider.ts    Responses API provider profiles and injectable transport
   feedback-archive.ts     restricted R2 keys and exact-byte writes
   feedback.ts             generate/read/review operations
   feedback-web.ts         researcher feedback routes and form parsing

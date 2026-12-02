@@ -12,6 +12,7 @@ import { parseDatasetPackage } from '../src/dataset-package';
 import type { CriterionFeedback, FeedbackDocument } from '../src/feedback-contract';
 import type { FeedbackProjection } from '../src/feedback-evidence';
 import type { FeedbackDeps } from '../src/feedback';
+import { resolveFeedbackProvider } from '../src/feedback-provider';
 import { createAssignment, type AssignmentVersionDetail } from '../src/repository';
 import { createSubmissionRun } from '../src/runs';
 import { sha256Hex } from '../src/upload';
@@ -77,6 +78,8 @@ export async function completeRun(version: AssignmentVersionDetail, userId: stri
 export interface CapturedRequest {
   body: Uint8Array;
   text: string;
+  url: string;
+  authorization: string | null;
 }
 
 export interface ProviderTransport {
@@ -97,7 +100,12 @@ export function captureTransport(
     async transport(request: Request): Promise<Response> {
       const body = new Uint8Array(await request.clone().arrayBuffer());
       const text = new TextDecoder().decode(body);
-      requests.push({ body, text });
+      requests.push({
+        body,
+        text,
+        url: request.url,
+        authorization: request.headers.get('authorization'),
+      });
       return handler(text);
     },
   };
@@ -153,6 +161,7 @@ export function feedbackDeps(overrides: Partial<FeedbackDeps> = {}): FeedbackDep
   return {
     db: env.DB,
     archive: env.FEEDBACK_ARCHIVE,
+    provider: resolveFeedbackProvider('openai', undefined),
     model: 'test-model',
     apiKey: 'test-key',
     transport: () => Promise.reject(new Error('Unexpected provider call')),

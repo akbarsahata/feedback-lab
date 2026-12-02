@@ -173,13 +173,13 @@ function attemptPanel(view: FeedbackView, options: FeedbackPageOptions): string 
       <button class="primary" type="submit">${failed === undefined ? 'Generate feedback' : 'Retry generation'}</button>
     </form>`;
   } else {
-    action = '<div class="alert alert-warn" role="status"><strong>Generation is unavailable.</strong> This deployment requires a feedback model, API key, and private archive. Saved drafts remain reviewable.</div>';
+    action = '<div class="alert alert-warn" role="status"><strong>Generation is unavailable.</strong> This deployment requires a supported feedback provider, model, API key, and private archive. Saved drafts remain reviewable.</div>';
   }
 
   return `<section class="panel end">
   <div class="panel-top"><h2>Generation attempts</h2><span class="tag">${attempts.length}</span></div>
   <div class="table-wrap"><table>
-    <thead><tr><th>Attempt</th><th>Status</th><th>Model / prompt</th><th>Failure</th><th>Archive</th></tr></thead>
+    <thead><tr><th>Attempt</th><th>Status</th><th>Provider / model / prompt</th><th>Failure</th><th>Archive</th></tr></thead>
     <tbody>${rows}</tbody>
   </table></div>
   <div class="pad stack">${action}</div>
@@ -198,7 +198,7 @@ function attemptRow(attempt: FeedbackAttemptView): string {
   return `<tr>
   <td class="small"><span class="mono">${escapeHtml(attempt.id)}</span><br>${escapeHtml(formatTimestamp(attempt.createdAt))}<br>${escapeHtml(attempt.providerResponseId ?? '')}</td>
   <td><span class="tag ${statusClass}">${escapeHtml(attempt.status)}</span></td>
-  <td class="small"><span class="mono">${escapeHtml(attempt.modelId)}</span><br>${escapeHtml(attempt.promptVersion)} · ${escapeHtml(attempt.schemaVersion)}</td>
+  <td class="small"><span class="mono">${escapeHtml(attempt.providerId)}</span> · <span class="mono">${escapeHtml(attempt.modelId)}</span><br>${escapeHtml(attempt.promptVersion)} · ${escapeHtml(attempt.schemaVersion)}${attempt.reasoningEffort === null ? '' : `<br>reasoning ${escapeHtml(attempt.reasoningEffort)}`}</td>
   <td class="small">${failure}</td>
   <td class="small">${escapeHtml(archiveLabel(attempt))}</td>
 </tr>`;
@@ -601,7 +601,7 @@ export function oversizeFeedbackPage(
 <section class="panel">
   <div class="panel-top"><h2>Generation attempts</h2><span class="tag">${attempts.length}</span></div>
   <div class="table-wrap"><table>
-    <thead><tr><th>Attempt</th><th>Status</th><th>Model / prompt</th><th>Failure</th><th>Archive</th></tr></thead>
+    <thead><tr><th>Attempt</th><th>Status</th><th>Provider / model / prompt</th><th>Failure</th><th>Archive</th></tr></thead>
     <tbody>${rows}</tbody>
   </table></div>
   <div class="pad stack">${retry}</div>

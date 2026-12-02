@@ -3,7 +3,8 @@ import type { FeedbackProjection } from './feedback-evidence';
 
 export const FEEDBACK_PROMPT_VERSION = 'direct-feedback/v2';
 
-export const FEEDBACK_PROVIDER_ENDPOINT = 'https://api.openai.com/v1/responses';
+export const OPENAI_ENDPOINT = 'https://api.openai.com/v1/responses';
+export const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/responses';
 export const FEEDBACK_MAX_OUTPUT_TOKENS = 6000;
 export const FEEDBACK_PROVIDER_DEADLINE_MS = 45_000;
 /** The parser refuses larger bodies; the raw bytes are still archived. */
@@ -20,6 +21,84 @@ For each row:
 - If the evidence cannot support a claim, set "insufficiency" to the specific gap and include only the evidence you actually used. Use null only when the row has supporting evidence and no gap.
 Do not invent tests, criteria, files, line numbers, or behaviour that the evidence does not show. Return only JSON that matches the provided schema.`;
 
+export type FeedbackProviderId = 'openai' | 'deepseek';
+export type FeedbackReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'max';
+
+export interface FeedbackProvider {
+  id: FeedbackProviderId;
+  endpoint: string;
+  /** OpenAI's `store` field; DeepSeek documents it as unsupported. */
+  sendStore: boolean;
+  /** OpenAI's `strict` flag; DeepSeek does not document it. */
+  sendStrict: boolean;
+  /** The resolved effort to send, or null to omit the `reasoning` field. */
+  reasoningEffort: FeedbackReasoningEffort | null;
+}
+
+interface ProviderDefinition {
+  endpoint: string;
+  apiKeyEnv: 'OPENAI_API_KEY' | 'DEEPSEEK_API_KEY';
+  sendStore: boolean;
+  sendStrict: boolean;
+  defaultReasoningEffort: FeedbackReasoningEffort | null;
+  allowedReasoningEfforts: readonly FeedbackReasoningEffort[];
+}
+
+const PROVIDERS: Record<FeedbackProviderId, ProviderDefinition> = {
+  openai: {
+    endpoint: OPENAI_ENDPOINT,
+    apiKeyEnv: 'OPENAI_API_KEY',
+    sendStore: true,
+    sendStrict: true,
+    defaultReasoningEffort: null,
+    allowedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+  },
+  deepseek: {
+    endpoint: DEEPSEEK_ENDPOINT,
+    apiKeyEnv: 'DEEPSEEK_API_KEY',
+    sendStore: false,
+    sendStrict: false,
+    defaultReasoningEffort: 'none',
+    allowedReasoningEfforts: ['none', 'low', 'high', 'max'],
+  },
+};
+
+/**
+ * Resolves the configured profile and its reasoning effort. Returns null for an
+ * unknown provider or an effort the profile does not support, so generation
+ * stays unavailable instead of sending a request the provider will reject.
+ */
+export function resolveFeedbackProvider(
+  providerId: string | undefined,
+  reasoningEffort: string | undefined,
+): FeedbackProvider | null {
+  const id = providerId?.trim().toLowerCase() || 'openai';
+  if (id !== 'openai' && id !== 'deepseek') return null;
+  const definition = PROVIDERS[id];
+  const requested = reasoningEffort?.trim().toLowerCase();
+  const resolved = requested === undefined || requested === ''
+    ? definition.defaultReasoningEffort
+    : requested;
+  if (
+    resolved !== null
+    && !definition.allowedReasoningEfforts.includes(resolved as FeedbackReasoningEffort)
+  ) {
+    return null;
+  }
+  return {
+    id,
+    endpoint: definition.endpoint,
+    sendStore: definition.sendStore,
+    sendStrict: definition.sendStrict,
+    reasoningEffort: resolved as FeedbackReasoningEffort | null,
+  };
+}
+
+/** Reads only the selected profile's secret; keys never cross providers. */
+export function feedbackProviderApiKey(provider: FeedbackProvider, env: Env): string | null {
+  return env[PROVIDERS[provider.id].apiKeyEnv]?.trim() || null;
+}
+
 export interface FeedbackRequestBody {
   text: string;
   bytes: Uint8Array;
@@ -31,12 +110,12 @@ export interface FeedbackRequestBody {
  * metadata never enter it.
  */
 export function buildFeedbackRequestBody(
+  provider: FeedbackProvider,
   model: string,
   projection: FeedbackProjection,
 ): FeedbackRequestBody {
-  const body = {
+  const body: Record<string, unknown> = {
     model,
-    store: false,
     stream: false,
     instructions: FEEDBACK_INSTRUCTIONS,
     input: projection.modelInputJson,
@@ -45,21 +124,26 @@ export function buildFeedbackRequestBody(
       format: {
         type: 'json_schema',
         name: 'direct_feedback',
-        strict: true,
+        ...(provider.sendStrict ? { strict: true } : {}),
         schema: FEEDBACK_JSON_SCHEMA,
       },
     },
   };
+  if (provider.sendStore) body.store = false;
+  if (provider.reasoningEffort !== null) {
+    body.reasoning = { effort: provider.reasoningEffort };
+  }
   const text = JSON.stringify(body);
   return { text, bytes: new TextEncoder().encode(text) };
 }
 
 export function buildProviderRequest(
+  provider: FeedbackProvider,
   bodyBytes: Uint8Array,
   apiKey: string,
   deadlineMs = FEEDBACK_PROVIDER_DEADLINE_MS,
 ): Request {
-  return new Request(FEEDBACK_PROVIDER_ENDPOINT, {
+  return new Request(provider.endpoint, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${apiKey}`,
@@ -213,7 +297,13 @@ export async function callFeedbackProvider(
     };
   }
   if (envelope.status === 'incomplete') {
-    return { ok: false, code: 'provider_incomplete', rawBytes, capture: 'buffered', ...withIds };
+    // Both providers mark a content-filter stop as incomplete; treat the
+    // provider declining as a refusal, not as a token-budget problem.
+    const reason = isRecord(envelope.incomplete_details)
+      ? envelope.incomplete_details.reason
+      : null;
+    const code = reason === 'content_filter' ? 'provider_refusal' : 'provider_incomplete';
+    return { ok: false, code, rawBytes, capture: 'buffered', ...withIds };
   }
 
   const output = outputContent(envelope.output);
