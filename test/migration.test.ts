@@ -215,6 +215,84 @@ describe('migration 0003 from old migrations and data', () => {
   });
 });
 
+describe('migration 0007 from pre-provider feedback data', () => {
+  it('backfills existing attempts as OpenAI and keeps foreign keys valid', async () => {
+    await resetToSchema(env.PRE_PROVIDER_TEST_MIGRATIONS);
+    await seedLegacyEvidence();
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO feedback_targets
+           (id, target_key, kind, run_id, dataset_revision_id, dataset_submission_id,
+            study_use, assignment_id, assignment_version_id, rubric_version_id,
+            test_suite_version_id, evidence_projection_version, evidence_digest, created_at)
+         VALUES ('ft1', 'ordinary:run1', 'ordinary', 'run1', NULL, NULL, NULL,
+                 'a1', 'v1', 'rv1', 'ts1', 'feedback-evidence/v1', 'digest', ?)`,
+      ).bind(NOW),
+      env.DB.prepare(
+        `INSERT INTO feedback_attempts
+           (id, target_id, status, created_by, created_at, lease_expires_at, finished_at,
+            model_id, prompt_version, schema_version,
+            request_archive_status, response_archive_status)
+         VALUES ('fa1', 'ft1', 'failed', 'u1', ?, ?, ?, 'gpt-legacy',
+                 'direct-feedback/v2', 'feedback/v1', 'not_required', 'none')`,
+      ).bind(NOW, NOW, NOW),
+      env.DB.prepare(
+        `INSERT INTO feedback_drafts
+           (id, target_id, attempt_id, ai_draft_json, pre_review_json, schema_version, created_at)
+         VALUES ('fd1', 'ft1', 'fa1', '{"criteria":[]}', '{"criteria":[]}', 'feedback/v1', ?)`,
+      ).bind(NOW),
+    ]);
+
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+
+    const attempt = await env.DB.prepare(
+      `SELECT provider_id, provider_endpoint, reasoning_effort
+       FROM feedback_attempts WHERE id = 'fa1'`,
+    ).first<{
+      provider_id: string;
+      provider_endpoint: string;
+      reasoning_effort: string | null;
+    }>();
+    expect(attempt).toEqual({
+      provider_id: 'openai',
+      provider_endpoint: 'https://api.openai.com/v1/responses',
+      reasoning_effort: null,
+    });
+
+    const draft = await env.DB.prepare(
+      `SELECT attempt_id FROM feedback_drafts WHERE id = 'fd1'`,
+    ).first<{ attempt_id: string }>();
+    expect(draft?.attempt_id).toBe('fa1');
+
+    await env.DB.prepare(
+      `INSERT INTO feedback_attempts
+         (id, target_id, status, created_by, created_at, lease_expires_at, finished_at,
+          model_id, provider_id, provider_endpoint, prompt_version, schema_version,
+          reasoning_effort, request_archive_status, response_archive_status)
+       VALUES ('fa2', 'ft1', 'failed', 'u1', ?, ?, ?, 'deepseek-flash', 'deepseek',
+               'https://api.deepseek.com/responses', 'direct-feedback/v2', 'feedback/v1',
+               'none', 'not_required', 'none')`,
+    ).bind(NOW, NOW, NOW).run();
+    const deepseek = await env.DB.prepare(
+      `SELECT provider_id, provider_endpoint, reasoning_effort
+       FROM feedback_attempts WHERE id = 'fa2'`,
+    ).first<{
+      provider_id: string;
+      provider_endpoint: string;
+      reasoning_effort: string | null;
+    }>();
+    expect(deepseek).toEqual({
+      provider_id: 'deepseek',
+      provider_endpoint: 'https://api.deepseek.com/responses',
+      reasoning_effort: 'none',
+    });
+
+    const violations = await env.DB.prepare('PRAGMA foreign_key_check').all();
+    expect(violations.results).toEqual([]);
+  });
+});
+
 describe('migration 0006 from pre-feedback data', () => {
   it('adds feedback tables without rewriting existing run and dataset rows', async () => {
     await resetToSchema(env.PRE_FEEDBACK_TEST_MIGRATIONS);

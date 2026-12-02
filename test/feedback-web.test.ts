@@ -23,6 +23,7 @@ import {
   createScriptVersion,
   feedbackDeps,
   frozenDataset,
+  providerFor,
   queuedRun,
   validFeedback,
 } from './feedback-fixtures';
@@ -401,6 +402,52 @@ describe('feedback UI and generation entry points', () => {
     expect(html).toContain('The model provider could not complete the request.');
     expect(html).not.toContain(canary);
     expect(html).not.toContain('raw request');
+  });
+
+  it('shows the DeepSeek provider and reasoning effort on the attempt', async () => {
+    const researcher = await signIn(await seedUser());
+    const { runId } = await completeRun(
+      await createFunctionVersion(researcher.user.id),
+      researcher.user.id,
+    );
+    const target: FeedbackTarget = { kind: 'ordinary', runId };
+    const projection = await resolveFeedbackProjection(env.DB, target);
+    const feedback = validFeedback(projection);
+    const deps: FeedbackDeps = feedbackDeps({
+      provider: providerFor('deepseek', 'high', 'deepseek-key'),
+      model: 'deepseek-flash',
+      transport: async () => completedEnvelope(feedback),
+    });
+    await generateFeedback(deps, target, researcher.user.id);
+
+    const page = await handleFeedbackHtml(
+      requestFor(FEEDBACK_PATH(runId), researcher),
+      env,
+      FEEDBACK_PATH(runId),
+      deps,
+    );
+    const html = await page!.text();
+    expect(html).toContain('Provider / model / prompt');
+    expect(html).toContain('deepseek');
+    expect(html).toContain('deepseek-flash');
+    expect(html).toContain('reasoning high');
+  });
+
+  it('keeps a saved draft reviewable when generation is unavailable', async () => {
+    const researcher = await signIn(await seedUser());
+    const fixture = await draftFixture(researcher);
+
+    const page = await handleFeedbackHtml(
+      requestFor(FEEDBACK_PATH(fixture.runId), researcher),
+      env,
+      FEEDBACK_PATH(fixture.runId),
+      feedbackDeps({ provider: null }),
+    );
+    const html = await page!.text();
+    expect(html).toContain('Feedback draft');
+    expect(html).toContain(fixture.feedback.criteria[0]!.finding);
+    expect(html).not.toContain('Generate feedback');
+    expect(html).not.toContain('Retry generation');
   });
 
   it('keeps use on study generation redirects and review form actions', async () => {

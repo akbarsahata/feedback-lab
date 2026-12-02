@@ -1,12 +1,18 @@
 import { env } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import { validateConfig } from '../src/config';
+import { FEEDBACK_JSON_SCHEMA } from '../src/feedback-contract';
 import { reviseAssignment } from '../src/repository';
 import {
+  DEEPSEEK_ENDPOINT,
+  FEEDBACK_INSTRUCTIONS,
   FEEDBACK_MAX_CAPTURE_BYTES,
+  FEEDBACK_MAX_OUTPUT_TOKENS,
   FEEDBACK_MAX_RESPONSE_BYTES,
-} from '../src/feedback-openai';
+  OPENAI_ENDPOINT,
+} from '../src/feedback-provider';
 import {
+  appendFeedbackReview,
   generateFeedback,
   readFeedback,
   type FeedbackDeps,
@@ -32,6 +38,7 @@ import {
   createScriptVersion,
   feedbackDeps,
   FEEDBACK_NOW,
+  providerFor,
   queuedRun,
   validFeedback,
 } from './feedback-fixtures';
@@ -80,18 +87,32 @@ describe('ordinary feedback generation', () => {
     await generateFeedback(feedbackDeps({ transport: provider.transport }), target(runId), user.id);
 
     expect(provider.requests).toHaveLength(1);
+    expect(provider.requests[0]).toMatchObject({
+      url: OPENAI_ENDPOINT,
+      authorization: 'Bearer openai-key',
+    });
+    const expectedBody = {
+      model: 'test-model',
+      store: false,
+      stream: false,
+      instructions: FEEDBACK_INSTRUCTIONS,
+      input: projection.modelInputJson,
+      max_output_tokens: FEEDBACK_MAX_OUTPUT_TOKENS,
+      text: {
+        format: {
+          type: 'json_schema',
+          name: 'direct_feedback',
+          strict: true,
+          schema: FEEDBACK_JSON_SCHEMA,
+        },
+      },
+    };
+    expect(provider.requests[0]!.text).toBe(JSON.stringify(expectedBody));
+
     const body = JSON.parse(provider.requests[0]!.text) as {
-      model: string;
-      store: boolean;
-      stream: boolean;
       input: string;
       instructions: string;
-      text: { format: { type: string; strict: boolean } };
     };
-    expect(body.model).toBe('test-model');
-    expect(body.store).toBe(false);
-    expect(body.stream).toBe(false);
-    expect(body.text.format).toMatchObject({ type: 'json_schema', strict: true });
     expect(body.instructions).toContain('Never describe a test whose outcome is unavailable');
 
     const input = JSON.parse(body.input) as {
@@ -115,6 +136,9 @@ describe('ordinary feedback generation', () => {
     expect(view.state.draft?.aiDraft).toEqual(feedback);
     expect(view.state.attempts[0]).toMatchObject({
       status: 'succeeded',
+      providerId: 'openai',
+      providerEndpoint: OPENAI_ENDPOINT,
+      reasoningEffort: null,
       modelId: 'test-model',
       promptVersion: 'direct-feedback/v2',
       providerResponseId: 'resp_test',
@@ -138,7 +162,7 @@ describe('ordinary feedback generation', () => {
     await generateFeedback(
       feedbackDeps({
         model: null,
-        apiKey: null,
+        provider: providerFor('openai', undefined, null),
         transport: async () => {
           called = true;
           return completedEnvelope({});
@@ -595,6 +619,276 @@ describe('ordinary feedback generation', () => {
     await expect(
       resolveFeedbackProjection(env.DB, target('00000000-0000-0000-0000-000000000000')),
     ).rejects.toBeInstanceOf(FeedbackTargetError);
+  });
+});
+
+describe('DeepSeek provider profile', () => {
+  const deepseekDeps = (overrides: Partial<FeedbackDeps> = {}): FeedbackDeps => feedbackDeps({
+    provider: providerFor('deepseek', undefined, 'deepseek-key'),
+    model: 'deepseek-flash',
+    ...overrides,
+  });
+
+  const deepseekEnvelope = (output: unknown): Response => completedEnvelope(output, {
+    id: 'resp_ds',
+    model: 'DeepSeek-V4.1-Flash-1017',
+    requestId: null,
+  });
+
+  it('sends the DeepSeek Responses request and records provider provenance', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection);
+    const provider = captureTransport(() => deepseekEnvelope(feedback));
+    const deps = deepseekDeps({ transport: provider.transport });
+
+    await generateFeedback(deps, target(runId), user.id);
+
+    expect(provider.requests[0]).toMatchObject({
+      url: DEEPSEEK_ENDPOINT,
+      authorization: 'Bearer deepseek-key',
+    });
+    const expectedBody = {
+      model: 'deepseek-flash',
+      stream: false,
+      instructions: FEEDBACK_INSTRUCTIONS,
+      input: projection.modelInputJson,
+      max_output_tokens: FEEDBACK_MAX_OUTPUT_TOKENS,
+      text: {
+        format: {
+          type: 'json_schema',
+          name: 'direct_feedback',
+          schema: FEEDBACK_JSON_SCHEMA,
+        },
+      },
+      reasoning: { effort: 'none' },
+    };
+    expect(provider.requests[0]!.text).toBe(JSON.stringify(expectedBody));
+
+    const view = await readFeedback(deps, target(runId));
+    expect(view.state.draft?.preReview).toEqual(feedback);
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'succeeded',
+      providerId: 'deepseek',
+      providerEndpoint: DEEPSEEK_ENDPOINT,
+      modelId: 'deepseek-flash',
+      reasoningEffort: 'none',
+      providerModel: 'DeepSeek-V4.1-Flash-1017',
+      providerResponseId: 'resp_ds',
+      providerRequestId: null,
+    });
+  });
+
+  it('sends and records an explicit reasoning effort', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection);
+    const provider = captureTransport(() => deepseekEnvelope(feedback));
+    const deps = deepseekDeps({
+      provider: providerFor('deepseek', 'high', 'deepseek-key'),
+      transport: provider.transport,
+    });
+
+    await generateFeedback(deps, target(runId), user.id);
+
+    const body = JSON.parse(provider.requests[0]!.text) as { reasoning?: { effort: string } };
+    expect(body.reasoning).toEqual({ effort: 'high' });
+    const view = await readFeedback(deps, target(runId));
+    expect(view.state.attempts[0]?.reasoningEffort).toBe('high');
+  });
+
+  it.each([
+    ['content_filter', 'provider_refusal'],
+    ['max_output_tokens', 'provider_incomplete'],
+  ] as const)('maps a %s stop to %s', async (reason, code) => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const deps = deepseekDeps({
+      transport: async () => new Response(
+        JSON.stringify({
+          id: 'resp_stop',
+          model: 'DeepSeek-V4.1-Flash-1017',
+          status: 'incomplete',
+          incomplete_details: { reason },
+          output: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    });
+
+    await generateFeedback(deps, target(runId), user.id);
+
+    const view = await readFeedback(deps, target(runId));
+    expect(view.state.draft).toBeNull();
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'failed',
+      failureCode: code,
+      responseArchiveStatus: 'stored',
+    });
+  });
+
+  it.each([402, 429, 500])('records DeepSeek HTTP %i as a provider error', async (status) => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const canary = 'deepseek-error-canary';
+    const deps = deepseekDeps({
+      transport: async () => new Response(canary, { status }),
+    });
+
+    await generateFeedback(deps, target(runId), user.id);
+
+    const view = await readFeedback(deps, target(runId));
+    expect(view.state.draft).toBeNull();
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'failed',
+      failureCode: 'provider_error',
+      responseArchiveStatus: 'stored',
+    });
+    expect(JSON.stringify(view.state.attempts[0])).not.toContain(canary);
+  });
+
+  it('ignores reasoning output when extracting the answer', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection);
+    const deps = deepseekDeps({
+      transport: async () => new Response(
+        JSON.stringify({
+          id: 'resp_reasoning',
+          model: 'DeepSeek-V4.1-Flash-1017',
+          status: 'completed',
+          output: [
+            {
+              type: 'reasoning',
+              content: [{ type: 'reasoning_text', text: '{"criteria":[]}' }],
+            },
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: JSON.stringify(feedback) }],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    });
+
+    await generateFeedback(deps, target(runId), user.id);
+
+    const view = await readFeedback(deps, target(runId));
+    expect(view.state.draft?.preReview).toEqual(feedback);
+  });
+
+  it('reports an unknown provider without calling it', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    let called = false;
+    await generateFeedback(
+      feedbackDeps({
+        provider: null,
+        transport: async () => {
+          called = true;
+          return deepseekEnvelope({ criteria: [] });
+        },
+      }),
+      target(runId),
+      user.id,
+    );
+
+    expect(called).toBe(false);
+    const view = await readFeedback(feedbackDeps(), target(runId));
+    expect(view.state.draft).toBeNull();
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'failed',
+      failureCode: 'provider_unconfigured',
+    });
+  });
+
+  it('does not call DeepSeek without its own key', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    let called = false;
+    await generateFeedback(
+      deepseekDeps({
+        provider: providerFor('deepseek', undefined, null),
+        transport: async () => {
+          called = true;
+          return deepseekEnvelope({ criteria: [] });
+        },
+      }),
+      target(runId),
+      user.id,
+    );
+
+    expect(called).toBe(false);
+    const view = await readFeedback(deepseekDeps(), target(runId));
+    expect(view.state.draft).toBeNull();
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'failed',
+      failureCode: 'model_unconfigured',
+      providerId: 'deepseek',
+      providerEndpoint: DEEPSEEK_ENDPOINT,
+    });
+  });
+
+  it('keeps the selected provider when its reasoning setting is invalid', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    let called = false;
+    const deps = deepseekDeps({
+      provider: providerFor('deepseek', 'minimal', 'deepseek-key'),
+      transport: async () => {
+        called = true;
+        return deepseekEnvelope({ criteria: [] });
+      },
+    });
+
+    await generateFeedback(deps, target(runId), user.id);
+
+    expect(called).toBe(false);
+    const view = await readFeedback(deps, target(runId));
+    expect(view.state.draft).toBeNull();
+    expect(view.state.attempts[0]).toMatchObject({
+      status: 'failed',
+      failureCode: 'provider_unconfigured',
+      providerId: 'deepseek',
+      providerEndpoint: DEEPSEEK_ENDPOINT,
+      reasoningEffort: null,
+    });
+  });
+
+  it('reviews a DeepSeek draft through accept, edit, and reject', async () => {
+    const user = await seedUser();
+    const { runId } = await completeRun(await createFunctionVersion(user.id), user.id);
+    const projection = await resolveFeedbackProjection(env.DB, target(runId));
+    const feedback = validFeedback(projection);
+    const deps = deepseekDeps({ transport: async () => deepseekEnvelope(feedback) });
+
+    await generateFeedback(deps, target(runId), user.id);
+    const draftId = (await readFeedback(deps, target(runId))).state.draft!.id;
+
+    await appendFeedbackReview(deps, target(runId), user.id, {
+      draftId,
+      expectedRevision: 0,
+      decision: 'accept',
+    });
+    await appendFeedbackReview(deps, target(runId), user.id, {
+      draftId,
+      expectedRevision: 1,
+      decision: 'edit',
+      edit: feedback,
+    });
+    const view = await appendFeedbackReview(deps, target(runId), user.id, {
+      draftId,
+      expectedRevision: 2,
+      decision: 'reject',
+    });
+
+    expect(view.state.draft?.reviews.map((review) => review.decision))
+      .toEqual(['accept', 'edit', 'reject']);
   });
 });
 

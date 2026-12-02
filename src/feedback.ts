@@ -26,8 +26,11 @@ import {
   callFeedbackProvider,
   FEEDBACK_PROMPT_VERSION,
   FEEDBACK_PROVIDER_DEADLINE_MS,
+  resolveFeedbackProvider,
+  type ConfiguredFeedbackProvider,
+  type FeedbackProvider,
   type ProviderFailureCode,
-} from './feedback-openai';
+} from './feedback-provider';
 import {
   attemptIsLive,
   claimAttempt,
@@ -53,6 +56,7 @@ export const FEEDBACK_COMMIT_RESERVE_MS = 10_000;
 export type FeedbackFailureCode =
   | ProviderFailureCode
   | 'model_unconfigured'
+  | 'provider_unconfigured'
   | 'archive_unconfigured'
   | 'archive_failed'
   | 'oversize'
@@ -67,6 +71,7 @@ export type FeedbackFailureCode =
 /** Safe copy for researchers. Provider body fragments never reach this map. */
 export const FEEDBACK_FAILURE_MESSAGES: Record<FeedbackFailureCode, string> = {
   model_unconfigured: 'Feedback generation is not configured for this deployment.',
+  provider_unconfigured: 'Feedback generation is not configured for the selected provider.',
   archive_unconfigured: 'The feedback archive is not configured, so the model was not called.',
   provider_error: 'The model provider could not complete the request.',
   provider_timeout: 'The model did not respond before the deadline.',
@@ -97,8 +102,8 @@ export class FeedbackValidationError extends Error {
 export interface FeedbackDeps {
   db: D1Database;
   archive: R2Bucket | null;
+  provider: FeedbackProvider | null;
   model: string | null;
-  apiKey: string | null;
   transport: (request: Request) => Promise<Response>;
   now: () => Date;
   leaseMs?: number;
@@ -109,17 +114,37 @@ export function feedbackDepsFromEnv(env: Env): FeedbackDeps {
   return {
     db: env.DB,
     archive: env.FEEDBACK_ARCHIVE ?? null,
+    provider: resolveFeedbackProvider(env),
     model: env.FEEDBACK_MODEL?.trim() || null,
-    apiKey: env.OPENAI_API_KEY?.trim() || null,
     transport: (request) => fetch(request),
     now: () => new Date(),
   };
 }
 
+type FeedbackUnavailableCode =
+  | 'model_unconfigured'
+  | 'provider_unconfigured'
+  | 'archive_unconfigured';
+
+/**
+ * The single source of truth for whether generation can run, and why not.
+ * A missing key keeps the historical `model_unconfigured` code.
+ */
+function feedbackUnavailableCode(deps: FeedbackDeps): FeedbackUnavailableCode | null {
+  if (deps.provider === null || !deps.provider.valid) return 'provider_unconfigured';
+  if (deps.model === null || deps.provider.apiKey === null) return 'model_unconfigured';
+  if (deps.archive === null) return 'archive_unconfigured';
+  return null;
+}
+
 export function feedbackGenerationAvailable(
   deps: FeedbackDeps,
-): deps is FeedbackDeps & { model: string; apiKey: string; archive: R2Bucket } {
-  return deps.model !== null && deps.apiKey !== null && deps.archive !== null;
+): deps is FeedbackDeps & {
+  provider: ConfiguredFeedbackProvider;
+  model: string;
+  archive: R2Bucket;
+} {
+  return feedbackUnavailableCode(deps) === null;
 }
 
 export interface FeedbackView {
@@ -189,6 +214,11 @@ export async function generateFeedback(
     actorId,
     {
       modelId: model ?? 'unconfigured',
+      provider: {
+        providerId: deps.provider?.id ?? 'unconfigured',
+        providerEndpoint: deps.provider?.endpoint ?? 'unconfigured',
+        reasoningEffort: deps.provider?.reasoningEffort ?? null,
+      },
       promptVersion: FEEDBACK_PROMPT_VERSION,
       schemaVersion: FEEDBACK_SCHEMA_VERSION,
       leaseExpiresAt: new Date(started.getTime() + leaseMs).toISOString(),
@@ -201,14 +231,12 @@ export async function generateFeedback(
     return;
   }
   if (!feedbackGenerationAvailable(deps)) {
-    const code = deps.model === null || deps.apiKey === null
-      ? 'model_unconfigured'
-      : 'archive_unconfigured';
+    const code = feedbackUnavailableCode(deps) ?? 'provider_unconfigured';
     await finishAttemptFailure(deps.db, attemptId, code, deps.now().toISOString());
     return;
   }
 
-  const body = buildFeedbackRequestBody(deps.model, projection);
+  const body = buildFeedbackRequestBody(deps.provider, deps.model, projection);
   if (body.bytes.byteLength > FEEDBACK_MAX_REQUEST_BYTES) {
     await finishAttemptFailure(deps.db, attemptId, 'oversize', deps.now().toISOString());
     return;
@@ -248,7 +276,7 @@ export async function generateFeedback(
     return;
   }
 
-  const request = buildProviderRequest(body.bytes, deps.apiKey, providerDeadlineMs);
+  const request = buildProviderRequest(deps.provider, body.bytes, providerDeadlineMs);
   const outcome = await callFeedbackProvider(deps.transport, request);
 
   if (!outcome.ok) {

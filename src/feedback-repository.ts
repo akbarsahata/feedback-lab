@@ -7,6 +7,13 @@ import {
 
 export type StoredFeedbackDocument = FeedbackDocument;
 
+/** The provider, endpoint, and reasoning setting that produced an attempt. */
+export interface FeedbackProvenance {
+  providerId: string;
+  providerEndpoint: string;
+  reasoningEffort: string | null;
+}
+
 export interface TargetDbRow {
   id: string;
   target_key: string;
@@ -33,8 +40,11 @@ interface AttemptDbRow {
   lease_expires_at: string;
   finished_at: string | null;
   model_id: string;
+  provider_id: string;
+  provider_endpoint: string;
   prompt_version: string;
   schema_version: string;
+  reasoning_effort: string | null;
   provider_model: string | null;
   provider_response_id: string | null;
   provider_request_id: string | null;
@@ -62,7 +72,7 @@ interface ReviewDbRow {
   effective_json: string | null;
 }
 
-export interface FeedbackAttemptView {
+export interface FeedbackAttemptView extends FeedbackProvenance {
   id: string;
   /** An elapsed lease is presented as a failed, retryable attempt. */
   status: 'generating' | 'failed' | 'succeeded';
@@ -189,6 +199,7 @@ export async function claimAttempt(
   actorId: string,
   configuration: {
     modelId: string;
+    provider: FeedbackProvenance;
     promptVersion: string;
     schemaVersion: string;
     leaseExpiresAt: string;
@@ -202,9 +213,9 @@ export async function claimAttempt(
     .prepare(
       `INSERT INTO feedback_attempts
          (id, target_id, status, created_by, created_at, lease_expires_at, finished_at,
-          model_id, prompt_version, schema_version,
-          request_archive_status, response_archive_status)
-       SELECT ?, ?, 'generating', ?, ?, ?, NULL, ?, ?, ?, 'not_required', 'none'
+          model_id, provider_id, provider_endpoint, prompt_version, schema_version,
+          reasoning_effort, request_archive_status, response_archive_status)
+       SELECT ?, ?, 'generating', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'not_required', 'none'
        WHERE NOT EXISTS (SELECT 1 FROM feedback_drafts WHERE target_id = ?)
          AND NOT EXISTS (
            SELECT 1 FROM feedback_attempts WHERE target_id = ? AND status = 'generating'
@@ -218,8 +229,11 @@ export async function claimAttempt(
       now,
       configuration.leaseExpiresAt,
       configuration.modelId,
+      configuration.provider.providerId,
+      configuration.provider.providerEndpoint,
       configuration.promptVersion,
       configuration.schemaVersion,
+      configuration.provider.reasoningEffort,
       targetId,
       targetId,
     )
@@ -432,7 +446,8 @@ export async function loadFeedbackState(
   const { results: attempts } = await db
     .prepare(
       `SELECT id, status, created_at, lease_expires_at, finished_at, model_id,
-              prompt_version, schema_version, provider_model, provider_response_id,
+              provider_id, provider_endpoint, prompt_version, schema_version,
+              reasoning_effort, provider_model, provider_response_id,
               provider_request_id, failure_code, request_archive_status,
               response_archive_status
        FROM feedback_attempts WHERE target_id = ? ORDER BY created_at DESC, rowid DESC`,
@@ -544,8 +559,11 @@ function toAttemptView(row: AttemptDbRow, now: string): FeedbackAttemptView {
     createdAt: row.created_at,
     finishedAt: row.finished_at,
     modelId: row.model_id,
+    providerId: row.provider_id,
+    providerEndpoint: row.provider_endpoint,
     promptVersion: row.prompt_version,
     schemaVersion: row.schema_version,
+    reasoningEffort: row.reasoning_effort,
     providerModel: row.provider_model,
     providerResponseId: row.provider_response_id,
     providerRequestId: row.provider_request_id,
